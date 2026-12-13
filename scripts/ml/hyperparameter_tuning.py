@@ -1,25 +1,21 @@
-# -*- coding: utf-8 -*-
-"""Thực nghiệm Dò tìm và Tối ưu hóa Siêu tham số (Empirical Hyperparameter Tuning & Ablation Study).
-
-Mục tiêu khoa học:
-Thực hiện tìm kiếm trên lưới (Grid Search) và khảo sát thực nghiệm (Ablation Study)
-trên tập phát triển Walk-Forward (Fold 2: 13,103h Train -> 7d Gap -> 3,168h Val) để chứng minh
-tính tối ưu của bộ siêu tham số dựa trên số liệu thực nghiệm thay vì chỉ lý thuyết:
-
-1. Thí nghiệm 1: Dò tìm Learning Rate cho S-Mamba và S4D (1e-4, 5e-4, 1e-3, 3e-3, 5e-3, 1e-2).
-2. Thí nghiệm 2: Khảo sát Hàm tổn thất (MSE vs MAE vs Smooth L1 beta=0.5 vs Huber delta=1.0).
-3. Thí nghiệm 3: Khảo sát Độ dài ngữ cảnh quan sát Lookback Window (L = 12, 24, 48, 72 giờ).
-4. Thí nghiệm 4: Tìm kiếm trên lưới XGBoost (learning_rate in [0.01, 0.03, 0.05, 0.10] x max_depth in [4, 6, 8]).
-"""
 import os
 import sys
-import gc
 import json
 import time
+import shutil
+import warnings
 
-os.environ['KMP_DUPLICATE_LIB_OK'] = 'TRUE'
+warnings.filterwarnings("ignore")
+
+os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 import torch
 import torch.nn as nn
+
+torch.set_num_threads(min(12, os.cpu_count() or 4))
+
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", line_buffering=True)
+
 import numpy as np
 import pandas as pd
 from sklearn.preprocessing import StandardScaler
@@ -27,426 +23,436 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 import xgboost as xgb
 
 OUT_DIR = "data_exports/ml_results"
+ART_DIR = os.path.join("data_exports", "ml_results")
 os.makedirs(OUT_DIR, exist_ok=True)
-os.environ['MPLCONFIGDIR'] = os.path.join(OUT_DIR, '.mpl_cache')
+os.environ["MPLCONFIGDIR"] = os.path.join(OUT_DIR, ".mpl_cache")
 
 import matplotlib
-matplotlib.use('Agg')
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 sys.path.append(os.path.abspath("s4_3thuat_toan/code"))
-from models import SMamba, S4Forecaster
-
-if hasattr(sys.stdout, 'reconfigure'):
-    sys.stdout.reconfigure(encoding='utf-8')
+from models import SMamba, iTransformer
 
 
-def calc_wape(y_true, y_pred):
-    return float(np.sum(np.abs(y_true - y_pred)) / max(np.sum(np.abs(y_true)), 1e-6) * 100)
+def calc_metrics(y_true, y_pred):
+    mae = float(mean_absolute_error(y_true, y_pred))
+    rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
+    wape = float(np.sum(np.abs(y_true - y_pred)) / max(np.sum(np.abs(y_true)), 1e-6) * 100.0)
+    r2 = float(r2_score(y_true, y_pred))
+    return {"mae": mae, "rmse": rmse, "wape": wape, "r2": r2}
 
 
-def eval_batched(model, X_tensor, batch_size=256):
+def eval_batched(model, X_t, batch_size=256):
     model.eval()
     preds = []
     with torch.no_grad():
-        for b in range(0, len(X_tensor), batch_size):
-            preds.append(model(X_tensor[b : b + batch_size]))
-    return torch.cat(preds, dim=0)
+        for b in range(0, len(X_t), batch_size):
+            preds.append(model(X_t[b : b + batch_size]))
+    return torch.cat(preds, dim=0).cpu().numpy().flatten()
+
+
+def filter_collinear_features(df_tr, cand_cols, target_col, threshold=0.95):
+    corr_target = df_tr[cand_cols].apply(lambda col: df_tr[target_col].corr(col)).abs()
+    corr_mat = df_tr[cand_cols].corr().abs()
+    dropped = set()
+    for i in range(len(cand_cols)):
+        ci = cand_cols[i]
+        if ci in dropped:
+            continue
+        for j in range(i + 1, len(cand_cols)):
+            cj = cand_cols[j]
+            if cj in dropped:
+                continue
+            if corr_mat.loc[ci, cj] > threshold:
+                if abs(corr_target[ci] - corr_target[cj]) < 1e-6:
+                    if ci < cj:
+                        dropped.add(cj)
+                    else:
+                        dropped.add(ci)
+                        break
+                elif corr_target[ci] >= corr_target[cj]:
+                    dropped.add(cj)
+                else:
+                    dropped.add(ci)
+                    break
+    return [c for c in cand_cols if c not in dropped], sorted(list(dropped))
+
+
+def make_loss(name):
+    if name == "MSE":
+        return nn.MSELoss()
+    if name == "MAE":
+        return nn.L1Loss()
+    if name == "Huber":
+        return nn.HuberLoss(delta=1.0)
+    return nn.SmoothL1Loss(beta=0.5)
+
+
+def train_and_eval_seq(model, X_tr, y_tr, X_va, y_va_true, lr, loss_name, epochs, batch_size=256, seed=42):
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    loss_fn = make_loss(loss_name)
+    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+    t0 = time.time()
+    n = len(X_tr)
+    for _ in range(epochs):
+        model.train()
+        perm = torch.randperm(n)
+        for b in range(0, n, batch_size):
+            idx = perm[b : b + batch_size]
+            opt.zero_grad()
+            loss = loss_fn(model(X_tr[idx]), y_tr[idx])
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        sched.step()
+    dt = time.time() - t0
+    pred = eval_batched(model, X_va, batch_size=256)
+    m = calc_metrics(y_va_true, pred)
+    m["time_s"] = round(dt, 2)
+    return m
 
 
 def main():
-    print("=" * 80)
-    print("THỰC NGHIỆM DÒ TÌM VÀ TỐI ƯU HÓA SIÊU THAM SỐ (EMPIRICAL HYPERPARAMETER TUNING)")
-    print("=" * 80)
+    print("=" * 88, flush=True)
+    print("PHẦN 1: KIỂM CHỨNG CHỌN BIẾN ĐỒNG THUẬN TRÊN 3 FOLD WALK-FORWARD (DEV <= 23/06/2026)", flush=True)
+    print("=" * 88, flush=True)
 
-    # 1. Nạp dữ liệu và chuẩn bị dữ liệu Fold 2 (Fold kiểm thử cùng mùa với Test)
-    CSV_PATH = "data_exports/hourly_feature_store.csv"
-    df = pd.read_csv(CSV_PATH)
-    df['datetime'] = pd.to_datetime(df['datetime'])
-    df = df.sort_values('datetime').reset_index(drop=True)
+    df = pd.read_csv("data_exports/hourly_feature_store.csv")
+    df["datetime"] = pd.to_datetime(df["datetime"])
+    df = df.sort_values("datetime").reset_index(drop=True)
 
     target_col = "load_national"
-    consensus_features = [
-        'wx_temp_c', 'wx_humidity_pct', 'wx_solar_rad_wm2', 'wx_wind_speed_ms',
-        'wx_cloud_cover_pct', 'wx_precip_mm', 'hour_sin', 'hour_cos',
-        'dow_sin', 'dow_cos', 'month_sin', 'month_cos', 'is_weekend',
-        'load_national_lag1', 'load_national_lag2', 'load_national_lag24'
+    dev_cutoff = pd.Timestamp("2026-06-23 23:00:00")
+    df_dev = df[df["datetime"] <= dev_cutoff].copy().reset_index(drop=True)
+
+    cand_18 = [
+        "wx_temp_c", "wx_apparent_temp_c", "wx_humidity_pct", "wx_solar_rad_wm2",
+        "wx_wind_speed_ms", "wx_cloud_cover_pct", "wx_precip_mm",
+        "hour_sin", "hour_cos", "dow_sin", "dow_cos", "month_sin", "month_cos",
+        "is_weekend", "is_working_day",
+        "load_national_lag1", "load_national_lag2", "load_national_lag24",
     ]
-    exog_cols = [c for c in consensus_features if c != target_col]
+    folds_def = [
+        ("fold_1", "2024-12-31 23:00:00"),
+        ("fold_2", "2025-06-30 23:00:00"),
+        ("fold_3", "2025-12-31 23:00:00"),
+    ]
 
-    # Fold 2 Definition:
-    t_train_end = pd.Timestamp("2025-06-30 23:00:00")
-    t_gap_end   = pd.Timestamp("2025-07-07 23:00:00")
-    t_val_start = pd.Timestamp("2025-07-08 00:00:00")
-    t_val_end   = pd.Timestamp("2025-11-16 23:00:00")
+    fold_sets = []
+    fs_report = {"candidate_count": len(cand_18), "folds": {}}
+    for fid, tend in folds_def:
+        dtr = df_dev[df_dev["datetime"] <= pd.Timestamp(tend)]
+        sel, drp = filter_collinear_features(dtr, cand_18, target_col, threshold=0.95)
+        fold_sets.append(set(sel))
+        r_wknd = float(dtr[target_col].corr(dtr["is_weekend"]))
+        r_work = float(dtr[target_col].corr(dtr["is_working_day"]))
+        r_temp = float(dtr[target_col].corr(dtr["wx_temp_c"]))
+        r_app  = float(dtr[target_col].corr(dtr["wx_apparent_temp_c"]))
+        fs_report["folds"][fid] = {
+            "train_end": tend, "n_train": int(len(dtr)),
+            "selected": sorted(sel), "dropped": drp,
+            "r_is_weekend": round(r_wknd, 5), "r_is_working_day": round(r_work, 5),
+            "r_wx_temp_c": round(r_temp, 5), "r_wx_apparent_temp_c": round(r_app, 5),
+        }
+        print(
+            f"  * {fid} (n={len(dtr):,}): Giữ {len(sel)} | Loại {drp} | "
+            f"|r(weekend)|={abs(r_wknd):.5f} vs |r(working)|={abs(r_work):.5f} | "
+            f"|r(temp)|={abs(r_temp):.5f} vs |r(app)|={abs(r_app):.5f}",
+            flush=True,
+        )
 
-    df_train = df[df['datetime'] <= t_train_end].copy().reset_index(drop=True)
-    df_val   = df[(df['datetime'] >= t_val_start) & (df['datetime'] <= t_val_end)].copy().reset_index(drop=True)
+    consensus_16 = sorted(list(set.intersection(*fold_sets)))
+    fs_report["consensus_16"] = consensus_16
+    exog_13 = [c for c in consensus_16 if not c.startswith("load_national_lag")]
+    fs_report["exog_13"] = exog_13
+    print(f">>> CHỐT 16 BIẾN ĐỒNG THUẬN 3/3 FOLDS: {consensus_16}", flush=True)
+    print(f">>> CHỐT 14 KÊNH CHUỖI (load + 13 ngoại sinh): {['load_national'] + exog_13}", flush=True)
 
-    print(f">>> Cấu hình Fold 2: Train={len(df_train):,} giờ | Gap=168 giờ | Val={len(df_val):,} giờ", flush=True)
+    print("\n" + "=" * 88, flush=True)
+    print("PHẦN 2: DÒ SIÊU THAM SỐ SẠCH TRÊN FOLD 2 (BATCH_SIZE=256, KHÔNG RÒ RỈ VAL/TEST)", flush=True)
+    print("=" * 88, flush=True)
 
-    # Fit scaler duy nhất trên Train
-    scaler = StandardScaler()
-    scaler.fit(df_train[exog_cols].values)
+    t_tr_end = pd.Timestamp("2025-06-30 23:00:00")
+    t_va_start = pd.Timestamp("2025-07-08 00:00:00")
+    t_va_end = pd.Timestamp("2025-11-16 23:00:00")
 
-    df_train_norm = df_train.copy()
-    df_val_norm   = df_val.copy()
-    df_train_norm[exog_cols] = scaler.transform(df_train[exog_cols].values)
-    df_val_norm[exog_cols]   = scaler.transform(df_val[exog_cols].values)
+    df_tr_f2 = df[df["datetime"] <= t_tr_end].copy().reset_index(drop=True)
+    df_va_f2 = df[(df["datetime"] >= t_va_start) & (df["datetime"] <= t_va_end)].copy().reset_index(drop=True)
+    print(f"Fold 2: Train={len(df_tr_f2):,}h | Gap=168h | Val={len(df_va_f2):,}h (KHÓA CỨNG TEST 2026)", flush=True)
 
-    y_val_true = df_val[target_col].values
+    scaler_f2 = StandardScaler()
+    scaler_f2.fit(df_tr_f2[exog_13].values)
 
-    # Chuẩn bị sequence helper
-    def prepare_sequences(lookback_L):
-        # Ghép train + gap + val để lookback không bị hụt ở đầu val
-        df_sub = df[(df['datetime'] <= t_val_end)].copy().reset_index(drop=True)
-        df_sub_norm = df_sub.copy()
-        df_sub_norm[exog_cols] = scaler.transform(df_sub[exog_cols].values)
-
-        seq_cols = [target_col] + exog_cols
-        raw = df_sub_norm[seq_cols].values
+    seq_cache = {}
+    def get_seq_f2(L_val):
+        if L_val in seq_cache:
+            return seq_cache[L_val]
+        df_sub = df[df["datetime"] <= t_va_end].copy().reset_index(drop=True)
+        df_sub[exog_13] = scaler_f2.transform(df_sub[exog_13].values)
+        seq_cols = [target_col] + exog_13
+        raw = df_sub[seq_cols].values.astype(np.float32)
         N = len(df_sub)
-        X_all = np.zeros((N - lookback_L, lookback_L, len(seq_cols)), dtype=np.float32)
-        y_all = np.zeros((N - lookback_L, 1), dtype=np.float32)
-        ts_all = df_sub['datetime'].iloc[lookback_L:].reset_index(drop=True)
+        X_a = np.zeros((N - L_val, L_val, len(seq_cols)), dtype=np.float32)
+        y_a = np.zeros((N - L_val, 1), dtype=np.float32)
+        ts_a = df_sub["datetime"].iloc[L_val:].reset_index(drop=True)
+        for i in range(L_val, N):
+            X_a[i - L_val] = raw[i - L_val : i]
+            y_a[i - L_val, 0] = raw[i, 0]
+        idx_tr = np.where(ts_a <= t_tr_end)[0]
+        idx_va = np.where((ts_a >= t_va_start) & (ts_a <= t_va_end))[0]
+        pack = (
+            torch.tensor(X_a[idx_tr], dtype=torch.float32),
+            torch.tensor(y_a[idx_tr], dtype=torch.float32),
+            torch.tensor(X_a[idx_va], dtype=torch.float32),
+            y_a[idx_va, 0],
+            len(seq_cols),
+        )
+        seq_cache[L_val] = pack
+        return pack
 
-        for i in range(lookback_L, N):
-            X_all[i - lookback_L] = raw[i - lookback_L : i]
-            y_all[i - lookback_L, 0] = raw[i, 0]
+    print("\n>>> [1/3] GRID SEARCH SẠCH CHO XGBOOST (CẮT 10% ĐUÔI TRAIN DỪNG SỚM, CHẤM TRÊN VAL FOLD 2):", flush=True)
+    n_tr_f2 = len(df_tr_f2)
+    n_val_in = int(n_tr_f2 * 0.1)
+    df_xgb_in_tr = df_tr_f2.iloc[:-n_val_in]
+    df_xgb_in_va = df_tr_f2.iloc[-n_val_in:]
 
-        idx_tr = np.where(ts_all <= t_train_end)[0]
-        idx_va = np.where((ts_all >= t_val_start) & (ts_all <= t_val_end))[0]
+    X_xgb_tr, y_xgb_tr = df_xgb_in_tr[consensus_16].values, df_xgb_in_tr[target_col].values
+    X_xgb_es, y_xgb_es = df_xgb_in_va[consensus_16].values, df_xgb_in_va[target_col].values
+    X_xgb_va, y_xgb_va = df_va_f2[consensus_16].values, df_va_f2[target_col].values
 
-        X_tr_t = torch.tensor(X_all[idx_tr], dtype=torch.float32)
-        y_tr_t = torch.tensor(y_all[idx_tr], dtype=torch.float32)
-        X_va_t = torch.tensor(X_all[idx_va], dtype=torch.float32)
-        y_va_true_sub = y_all[idx_va, 0]
+    xgb_grid_rows = []
+    for depth in (4, 6, 8):
+        for lr in (0.01, 0.03, 0.05, 0.10):
+            for mcw in (1, 5):
+                m_x = xgb.XGBRegressor(
+                    n_estimators=1000, learning_rate=lr, max_depth=depth,
+                    min_child_weight=mcw, subsample=0.8, colsample_bytree=0.8,
+                    early_stopping_rounds=30, random_state=42, n_jobs=-1,
+                )
+                m_x.fit(X_xgb_tr, y_xgb_tr, eval_set=[(X_xgb_es, y_xgb_es)], verbose=False)
+                p_va = m_x.predict(X_xgb_va)
+                mt = calc_metrics(y_xgb_va, p_va)
+                row = {
+                    "max_depth": depth, "learning_rate": lr, "min_child_weight": mcw,
+                    "best_iteration": int(m_x.best_iteration), **mt,
+                }
+                xgb_grid_rows.append(row)
+                print(
+                    f"  * depth={depth} | lr={lr:<4} | mcw={mcw} | trees={m_x.best_iteration:3d} -> "
+                    f"Val MAE={mt['mae']:6.2f} MW | RMSE={mt['rmse']:7.2f} | WAPE={mt['wape']:.2f}%",
+                    flush=True,
+                )
 
-        return X_tr_t, y_tr_t, X_va_t, y_va_true_sub, len(seq_cols)
+    best_xgb = min(xgb_grid_rows, key=lambda r: r["mae"])
+    print(
+        f">>> CHỐT XGBOOST TỐI ƯU: max_depth={best_xgb['max_depth']}, lr={best_xgb['learning_rate']}, "
+        f"min_child_weight={best_xgb['min_child_weight']} (Val MAE={best_xgb['mae']:.2f} MW)",
+        flush=True,
+    )
+
+    print("\n>>> [2/3] DÒ SIÊU THAM SỐ CHO iTransformer (14 KÊNH, EPOCHS=8, BATCH=256):", flush=True)
+    it_lookback_rows, it_lr_rows, it_loss_rows, it_arch_rows = [], [], [], []
+
+    for L_v in (12, 24, 48, 72):
+        Xtr, ytr, Xva, yva, Fn = get_seq_f2(L_v)
+        m = iTransformer(Fn, L_v, 1, d_model=32, n_layers=2, n_heads=4, dropout=0.1)
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=3e-3, loss_name="SmoothL1", epochs=8)
+        it_lookback_rows.append({"lookback": L_v, **r})
+        print(f"  [iTrans Lookback] L={L_v:2d}h -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f} | {r['time_s']:4.1f}s", flush=True)
+    best_it_L = min(it_lookback_rows, key=lambda r: r["mae"])["lookback"]
+
+    Xtr, ytr, Xva, yva, Fn = get_seq_f2(best_it_L)
+    for lr_v in (5e-4, 1e-3, 3e-3, 5e-3, 1e-2):
+        m = iTransformer(Fn, best_it_L, 1, d_model=32, n_layers=2, n_heads=4, dropout=0.1)
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=lr_v, loss_name="SmoothL1", epochs=8)
+        it_lr_rows.append({"learning_rate": lr_v, **r})
+        print(f"  [iTrans LR @ L={best_it_L}h] lr={lr_v:<6} -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f} | {r['time_s']:4.1f}s", flush=True)
+    best_it_lr = min(it_lr_rows, key=lambda r: r["mae"])["learning_rate"]
+
+    for ls_v in ("MSE", "MAE", "Huber", "SmoothL1"):
+        m = iTransformer(Fn, best_it_L, 1, d_model=32, n_layers=2, n_heads=4, dropout=0.1)
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=best_it_lr, loss_name=ls_v, epochs=8)
+        it_loss_rows.append({"loss_function": ls_v, **r})
+        print(f"  [iTrans Loss @ L={best_it_L}h, lr={best_it_lr}] {ls_v:<8} -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f}", flush=True)
+    best_it_loss = min(it_loss_rows, key=lambda r: r["mae"])["loss_function"]
+
+    for dm, nl, nh in ((32, 2, 4), (64, 2, 4), (32, 3, 4)):
+        m = iTransformer(Fn, best_it_L, 1, d_model=dm, n_layers=nl, n_heads=nh, dropout=0.1)
+        n_p = sum(p.numel() for p in m.parameters())
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=best_it_lr, loss_name=best_it_loss, epochs=8)
+        it_arch_rows.append({"d_model": dm, "n_layers": nl, "n_heads": nh, "params": n_p, **r})
+        print(f"  [iTrans Arch] d={dm}, layers={nl}, heads={nh} ({n_p:,}p) -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f} | {r['time_s']:4.1f}s", flush=True)
+    best_it_arch = min(it_arch_rows, key=lambda r: r["mae"])
+
+    best_itrans = {
+        "lookback": int(best_it_L),
+        "learning_rate": float(best_it_lr),
+        "loss_function": str(best_it_loss),
+        "d_model": int(best_it_arch["d_model"]),
+        "n_layers": int(best_it_arch["n_layers"]),
+        "n_heads": int(best_it_arch["n_heads"]),
+        "epochs": 8,
+        "dropout": 0.1,
+        "val_mae": round(best_it_arch["mae"], 2),
+    }
+    print(f">>> CHỐT iTransformer TỐI ƯU: {best_itrans}", flush=True)
+
+    print("\n>>> [3/3] DÒ SIÊU THAM SỐ CHO S-MAMBA (14 KÊNH, EPOCHS=5, BATCH=256):", flush=True)
+    sm_lookback_rows, sm_lr_rows, sm_loss_rows, sm_arch_rows = [], [], [], []
+
+    for L_v in (12, 24, 48, 72):
+        Xtr, ytr, Xva, yva, Fn = get_seq_f2(L_v)
+        m = SMamba(Fn, L_v, 1, d_model=32, n_layers=2, d_state=16, dropout=0.1)
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=3e-3, loss_name="SmoothL1", epochs=5)
+        sm_lookback_rows.append({"lookback": L_v, **r})
+        print(f"  [S-Mamba Lookback] L={L_v:2d}h -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f} | {r['time_s']:4.1f}s", flush=True)
+    best_sm_L = min(sm_lookback_rows, key=lambda r: r["mae"])["lookback"]
+
+    Xtr, ytr, Xva, yva, Fn = get_seq_f2(best_sm_L)
+    for lr_v in (5e-4, 1e-3, 3e-3, 5e-3, 1e-2):
+        m = SMamba(Fn, best_sm_L, 1, d_model=32, n_layers=2, d_state=16, dropout=0.1)
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=lr_v, loss_name="SmoothL1", epochs=5)
+        sm_lr_rows.append({"learning_rate": lr_v, **r})
+        print(f"  [S-Mamba LR @ L={best_sm_L}h] lr={lr_v:<6} -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f} | {r['time_s']:4.1f}s", flush=True)
+    best_sm_lr = min(sm_lr_rows, key=lambda r: r["mae"])["learning_rate"]
+
+    for ls_v in ("MSE", "MAE", "Huber", "SmoothL1"):
+        m = SMamba(Fn, best_sm_L, 1, d_model=32, n_layers=2, d_state=16, dropout=0.1)
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=best_sm_lr, loss_name=ls_v, epochs=5)
+        sm_loss_rows.append({"loss_function": ls_v, **r})
+        print(f"  [S-Mamba Loss @ L={best_sm_L}h, lr={best_sm_lr}] {ls_v:<8} -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f}", flush=True)
+    best_sm_loss = min(sm_loss_rows, key=lambda r: r["mae"])["loss_function"]
+
+    for dm, nl, ds in ((32, 2, 16), (64, 2, 16), (32, 3, 16)):
+        m = SMamba(Fn, best_sm_L, 1, d_model=dm, n_layers=nl, d_state=ds, dropout=0.1)
+        n_p = sum(p.numel() for p in m.parameters())
+        r = train_and_eval_seq(m, Xtr, ytr, Xva, yva, lr=best_sm_lr, loss_name=best_sm_loss, epochs=5)
+        sm_arch_rows.append({"d_model": dm, "n_layers": nl, "d_state": ds, "params": n_p, **r})
+        print(f"  [S-Mamba Arch] d={dm}, layers={nl}, state={ds} ({n_p:,}p) -> Val MAE={r['mae']:6.2f} MW | RMSE={r['rmse']:7.2f} | {r['time_s']:4.1f}s", flush=True)
+    best_sm_arch = min(sm_arch_rows, key=lambda r: r["mae"])
+
+    best_smamba = {
+        "lookback": int(best_sm_L),
+        "learning_rate": float(best_sm_lr),
+        "loss_function": str(best_sm_loss),
+        "d_model": int(best_sm_arch["d_model"]),
+        "n_layers": int(best_sm_arch["n_layers"]),
+        "d_state": int(best_sm_arch["d_state"]),
+        "epochs": 5,
+        "dropout": 0.1,
+        "val_mae": round(best_sm_arch["mae"], 2),
+    }
+    print(f">>> CHỐT S-MAMBA TỐI ƯU: {best_smamba}", flush=True)
 
     results_summary = {
-        "learning_rate_search": {},
-        "loss_function_search": {},
-        "lookback_search": {},
-        "xgboost_search": {}
+        "feature_selection_3fold": fs_report,
+        "best_hyperparams": {
+            "XGBoost": {
+                "max_depth": int(best_xgb["max_depth"]),
+                "learning_rate": float(best_xgb["learning_rate"]),
+                "min_child_weight": int(best_xgb["min_child_weight"]),
+                "subsample": 0.8,
+                "colsample_bytree": 0.8,
+                "n_estimators": 1000,
+                "early_stopping_rounds": 30,
+                "val_mae": round(best_xgb["mae"], 2),
+            },
+            "iTransformer": best_itrans,
+            "S_Mamba": best_smamba,
+        },
+        "xgboost_search": xgb_grid_rows,
+        "itransformer_search": {
+            "lookback": it_lookback_rows,
+            "learning_rate": it_lr_rows,
+            "loss_function": it_loss_rows,
+            "architecture": it_arch_rows,
+        },
+        "smamba_search": {
+            "lookback": sm_lookback_rows,
+            "learning_rate": sm_lr_rows,
+            "loss_function": sm_loss_rows,
+            "architecture": sm_arch_rows,
+        },
     }
 
-    # =========================================================================
-    # THÍ NGHIỆM 1: KHẢO SÁT LEARNING RATE (S-MAMBA & S4D)
-    # =========================================================================
-    print("\n" + "="*70)
-    print("THÍ NGHIỆM 1: DÒ TÌM LEARNING RATE (S-MAMBA & S4D)")
-    print("="*70)
-
-    lr_candidates = [1e-4, 5e-4, 1e-3, 3e-3, 5e-3, 1e-2]
-    X_tr_t, y_tr_t, X_va_t, y_va_true_24, F_num = prepare_sequences(lookback_L=24)
-    loss_smooth = nn.SmoothL1Loss(beta=0.5)
-
-    lr_results = []
-    for lr_val in lr_candidates:
-        print(f"\n--- Đang thử nghiệm Learning Rate = {lr_val} ---")
-        
-        # 1.1 S-Mamba
-        torch.manual_seed(42)
-        sm = SMamba(n_feat=F_num, lookback=24, horizon=1, d_model=32, n_layers=2, d_state=16, dropout=0.1)
-        opt_sm = torch.optim.AdamW(sm.parameters(), lr=lr_val, weight_decay=1e-4)
-        sched_sm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_sm, T_max=4)
-        
-        t0 = time.time()
-        for ep in range(4):
-            sm.train()
-            perm = torch.randperm(len(X_tr_t))
-            for b in range(0, len(perm), 128):
-                idx = perm[b : b + 128]
-                opt_sm.zero_grad()
-                loss = loss_smooth(sm(X_tr_t[idx]), y_tr_t[idx])
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(sm.parameters(), 1.0)
-                opt_sm.step()
-            sched_sm.step()
-            
-        p_val_sm = eval_batched(sm, X_va_t, batch_size=256).cpu().numpy().flatten()
-        mae_sm = float(mean_absolute_error(y_va_true_24, p_val_sm))
-        rmse_sm = float(np.sqrt(mean_squared_error(y_va_true_24, p_val_sm)))
-        wape_sm = calc_wape(y_va_true_24, p_val_sm)
-        r2_sm = float(r2_score(y_va_true_24, p_val_sm))
-        time_sm = time.time() - t0
-
-        # 1.2 S4D
-        torch.manual_seed(42)
-        s4 = S4Forecaster(n_feat=F_num, horizon=1, d_model=32, n_layers=2, d_state=32, dropout=0.1)
-        opt_s4 = torch.optim.AdamW(s4.parameters(), lr=lr_val, weight_decay=1e-4)
-        sched_s4 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_s4, T_max=4)
-        
-        t0 = time.time()
-        for ep in range(4):
-            s4.train()
-            perm = torch.randperm(len(X_tr_t))
-            for b in range(0, len(perm), 128):
-                idx = perm[b : b + 128]
-                opt_s4.zero_grad()
-                loss = loss_smooth(s4(X_tr_t[idx]), y_tr_t[idx])
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(s4.parameters(), 1.0)
-                opt_s4.step()
-            sched_s4.step()
-            
-        p_val_s4 = eval_batched(s4, X_va_t, batch_size=256).cpu().numpy().flatten()
-        mae_s4 = float(mean_absolute_error(y_va_true_24, p_val_s4))
-        rmse_s4 = float(np.sqrt(mean_squared_error(y_va_true_24, p_val_s4)))
-        wape_s4 = calc_wape(y_va_true_24, p_val_s4)
-        r2_s4 = float(r2_score(y_va_true_24, p_val_s4))
-        time_s4 = time.time() - t0
-
-        lr_results.append({
-            "learning_rate": lr_val,
-            "smamba_mae": mae_sm, "smamba_rmse": rmse_sm, "smamba_wape": wape_sm, "smamba_r2": r2_sm, "smamba_time": time_sm,
-            "s4d_mae": mae_s4, "s4d_rmse": rmse_s4, "s4d_wape": wape_s4, "s4d_r2": r2_s4, "s4d_time": time_s4
-        })
-        print(f"  * LR={lr_val:<7}: S-Mamba MAE={mae_sm:,.2f} MW (WAPE={wape_sm:.2f}%) | S4D MAE={mae_s4:,.2f} MW (WAPE={wape_s4:.2f}%)")
-
-    results_summary["learning_rate_search"] = lr_results
-
-    # =========================================================================
-    # THÍ NGHIỆM 2: KHẢO SÁT HÀM TỔN THẤT (LOSS FUNCTION ABLATION)
-    # =========================================================================
-    print("\n" + "="*70)
-    print("THÍ NGHIỆM 2: KHẢO SÁT HÀM TỔN THẤT (LOSS FUNCTION ABLATION)")
-    print("="*70)
-
-    loss_dict = {
-        "MSE (L2)": nn.MSELoss(),
-        "MAE (L1)": nn.L1Loss(),
-        "Huber (delta=1.0)": nn.HuberLoss(delta=1.0),
-        "Smooth L1 (beta=0.5)": nn.SmoothL1Loss(beta=0.5)
-    }
-
-    loss_results = []
-    for l_name, l_fn in loss_dict.items():
-        torch.manual_seed(42)
-        sm = SMamba(n_feat=F_num, lookback=24, horizon=1, d_model=32, n_layers=2, d_state=16, dropout=0.1)
-        opt_sm = torch.optim.AdamW(sm.parameters(), lr=3e-3, weight_decay=1e-4)
-        sched_sm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_sm, T_max=4)
-        
-        for ep in range(4):
-            sm.train()
-            perm = torch.randperm(len(X_tr_t))
-            for b in range(0, len(perm), 128):
-                idx = perm[b : b + 128]
-                opt_sm.zero_grad()
-                loss = l_fn(sm(X_tr_t[idx]), y_tr_t[idx])
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(sm.parameters(), 1.0)
-                opt_sm.step()
-            sched_sm.step()
-            
-        p_val_sm = eval_batched(sm, X_va_t, batch_size=256).cpu().numpy().flatten()
-        mae_sm = float(mean_absolute_error(y_va_true_24, p_val_sm))
-        rmse_sm = float(np.sqrt(mean_squared_error(y_va_true_24, p_val_sm)))
-        wape_sm = calc_wape(y_va_true_24, p_val_sm)
-        r2_sm = float(r2_score(y_va_true_24, p_val_sm))
-
-        loss_results.append({
-            "loss_function": l_name,
-            "mae": mae_sm, "rmse": rmse_sm, "wape": wape_sm, "r2": r2_sm
-        })
-        print(f"  * {l_name:<22}: MAE = {mae_sm:,.2f} MW | RMSE = {rmse_sm:,.2f} MW | WAPE = {wape_sm:.2f}% | R2 = {r2_sm:.4f}")
-
-    results_summary["loss_function_search"] = loss_results
-
-    # =========================================================================
-    # THÍ NGHIỆM 3: KHẢO SÁT ĐỘ DÀI NGỮ CẢNH LOOKBACK WINDOW (L)
-    # =========================================================================
-    print("\n" + "="*70)
-    print("THÍ NGHIỆM 3: KHẢO SÁT CỬA SỔ QUAN SÁT LỊCH SỬ LOOKBACK (L)")
-    print("="*70)
-
-    lookback_candidates = [12, 24, 48, 72]
-    lookback_results = []
-
-    for L_val in lookback_candidates:
-        X_tr_L, y_tr_L, X_va_L, y_va_true_L, F_num_L = prepare_sequences(lookback_L=L_val)
-        
-        torch.manual_seed(42)
-        sm = SMamba(n_feat=F_num_L, lookback=L_val, horizon=1, d_model=32, n_layers=2, d_state=16, dropout=0.1)
-        opt_sm = torch.optim.AdamW(sm.parameters(), lr=3e-3, weight_decay=1e-4)
-        sched_sm = torch.optim.lr_scheduler.CosineAnnealingLR(opt_sm, T_max=4)
-        
-        t0 = time.time()
-        for ep in range(4):
-            sm.train()
-            perm = torch.randperm(len(X_tr_L))
-            for b in range(0, len(perm), 128):
-                idx = perm[b : b + 128]
-                opt_sm.zero_grad()
-                loss = loss_smooth(sm(X_tr_L[idx]), y_tr_L[idx])
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(sm.parameters(), 1.0)
-                opt_sm.step()
-            sched_sm.step()
-            
-        p_val_sm = eval_batched(sm, X_va_L, batch_size=256).cpu().numpy().flatten()
-        mae_sm = float(mean_absolute_error(y_va_true_L, p_val_sm))
-        rmse_sm = float(np.sqrt(mean_squared_error(y_va_true_L, p_val_sm)))
-        wape_sm = calc_wape(y_va_true_L, p_val_sm)
-        r2_sm = float(r2_score(y_va_true_L, p_val_sm))
-        el_time = time.time() - t0
-
-        lookback_results.append({
-            "lookback_window": L_val,
-            "mae": mae_sm, "rmse": rmse_sm, "wape": wape_sm, "r2": r2_sm, "training_time_s": el_time
-        })
-        print(f"  * Lookback L={L_val:2d}h: MAE = {mae_sm:,.2f} MW | RMSE = {rmse_sm:,.2f} MW | WAPE = {wape_sm:.2f}% | Thời gian={el_time:.1f}s")
-
-    results_summary["lookback_search"] = lookback_results
-
-    # =========================================================================
-    # THÍ NGHIỆM 4: GRID SEARCH CHO XGBOOST (LEARNING RATE & MAX DEPTH)
-    # =========================================================================
-    print("\n" + "="*70)
-    print("THÍ NGHIỆM 4: GRID SEARCH CHO XGBOOST (LEARNING RATE X MAX DEPTH)")
-    print("="*70)
-
-    xgb_lr_grid = [0.01, 0.03, 0.05, 0.10]
-    xgb_depth_grid = [4, 6, 8]
-    xgb_results = []
-
-    X_tr_xgb = df_train[consensus_features].values
-    y_tr_xgb = df_train[target_col].values
-    X_va_xgb = df_val[consensus_features].values
-    y_va_xgb = df_val[target_col].values
-
-    for depth in xgb_depth_grid:
-        for lr in xgb_lr_grid:
-            m_xgb = xgb.XGBRegressor(
-                n_estimators=1000,
-                learning_rate=lr,
-                max_depth=depth,
-                subsample=0.8,
-                colsample_bytree=0.8,
-                early_stopping_rounds=30,
-                random_state=42,
-                n_jobs=-1
-            )
-            m_xgb.fit(
-                X_tr_xgb, y_tr_xgb,
-                eval_set=[(X_va_xgb, y_va_xgb)],
-                verbose=False
-            )
-            p_val = m_xgb.predict(X_va_xgb)
-            mae = float(mean_absolute_error(y_va_xgb, p_val))
-            rmse = float(np.sqrt(mean_squared_error(y_va_xgb, p_val)))
-            wape = calc_wape(y_va_xgb, p_val)
-            r2 = float(r2_score(y_va_xgb, p_val))
-            best_iter = int(m_xgb.best_iteration)
-
-            xgb_results.append({
-                "learning_rate": lr,
-                "max_depth": depth,
-                "best_iteration": best_iter,
-                "mae": mae, "rmse": rmse, "wape": wape, "r2": r2
-            })
-            print(f"  * Depth={depth} | LR={lr:<5}: MAE={mae:,.2f} MW | RMSE={rmse:,.2f} MW | WAPE={wape:.2f}% | Best Tree={best_iter}")
-
-    results_summary["xgboost_search"] = xgb_results
-
-    # Lưu kết quả dạng JSON
     json_path = os.path.join(OUT_DIR, "hyperparameter_tuning_results.json")
-    with open(json_path, 'w', encoding='utf-8') as f:
+    with open(json_path, "w", encoding="utf-8") as f:
         json.dump(results_summary, f, ensure_ascii=False, indent=2)
-    print(f"\n>>> Đã xuất báo cáo thực nghiệm siêu tham số: {json_path}")
+    print(f"\n>>> Đã lưu kết quả dò siêu tham số: {json_path}", flush=True)
 
-    # =========================================================================
-    # VẼ CÁC BIỂU ĐỒ CHỨNG MINH THỰC NGHIỆM ĐẠT CHUẨN KHOA HỌC
-    # =========================================================================
-    print("\n>>> Đang khởi tạo các biểu đồ thực nghiệm siêu tham số...", flush=True)
-
-    # 1. Biểu đồ Learning Rate Curve
     plt.figure(figsize=(10, 5))
-    lrs = [r["learning_rate"] for r in lr_results]
-    mae_sm_list = [r["smamba_mae"] for r in lr_results]
-    mae_s4_list = [r["s4d_mae"] for r in lr_results]
-
-    plt.plot(lrs, mae_sm_list, 'o-', color='#27ae60', linewidth=2.2, markersize=8, label='S-Mamba (Selective SSM)')
-    plt.plot(lrs, mae_s4_list, 's--', color='#2980b9', linewidth=2.0, markersize=8, label='S4D (Structured State Space)')
-    plt.xscale('log')
-    plt.axvline(x=3e-3, color='#e74c3c', linestyle=':', linewidth=1.8, label='Điểm tối ưu được chọn (lr = 3e-3)')
-    plt.title("KHẢO SÁT THỰC NGHIỆM TỐC ĐỘ HỌC (LEARNING RATE) TRÊN FOLD 2", fontsize=12, fontweight='bold', pad=10)
+    lrs = [r["learning_rate"] for r in sm_lr_rows]
+    plt.plot(lrs, [r["mae"] for r in sm_lr_rows], "o-", color="#27ae60", lw=2.3, ms=8, label=f"S-Mamba (L={best_sm_L}h)")
+    plt.plot(lrs, [r["mae"] for r in it_lr_rows], "s--", color="#2980b9", lw=2.1, ms=8, label=f"iTransformer (L={best_it_L}h)")
+    plt.xscale("log")
+    plt.title("KHẢO SÁT TỐC ĐỘ HỌC (LEARNING RATE) TRÊN FOLD 2 — S-MAMBA vs iTRANSFORMER", fontsize=11.5, fontweight="bold", pad=10)
     plt.xlabel("Learning Rate (Log Scale)", fontsize=11)
     plt.ylabel("Validation MAE (MW)", fontsize=11)
     plt.grid(True, which="both", ls=":", alpha=0.6)
-    plt.legend(frameon=True, facecolor='white', framealpha=0.9)
+    plt.legend(frameon=True, facecolor="white")
     plt.tight_layout()
     p1 = os.path.join(OUT_DIR, "tuning_learning_rate_curve.png")
-    plt.savefig(p1, dpi=200)
-    plt.close()
+    plt.savefig(p1, dpi=220); plt.close()
 
-    # 2. Biểu đồ Hàm tổn thất
-    plt.figure(figsize=(9, 5))
-    loss_names = [r["loss_function"] for r in loss_results]
-    mae_losses = [r["mae"] for r in loss_results]
-    colors = ['#bdc3c7', '#95a5a6', '#3498db', '#27ae60']
-
-    bars = plt.bar(loss_names, mae_losses, color=colors, width=0.55, edgecolor='black', linewidth=0.8)
-    for b in bars:
+    plt.figure(figsize=(9.5, 5))
+    x = np.arange(4); w = 0.35
+    lnames = [r["loss_function"] for r in sm_loss_rows]
+    b1 = plt.bar(x - w/2, [r["mae"] for r in it_loss_rows], w, color="#2980b9", alpha=0.88, edgecolor="black", label="iTransformer")
+    b2 = plt.bar(x + w/2, [r["mae"] for r in sm_loss_rows], w, color="#27ae60", alpha=0.88, edgecolor="black", label="S-Mamba")
+    for b in list(b1) + list(b2):
         h = b.get_height()
-        plt.text(b.get_x() + b.get_width() / 2, h + 8, f"{h:,.1f} MW", ha='center', va='bottom', fontsize=10, fontweight='bold')
-    plt.ylim(0, max(mae_losses) * 1.18)
-    plt.title("SO SÁNH THỰC NGHIỆM CÁC HÀM TỔN THẤT (LOSS FUNCTIONS) CHO S-MAMBA", fontsize=12, fontweight='bold', pad=10)
+        plt.text(b.get_x() + b.get_width()/2, h + 5, f"{h:.1f}", ha="center", va="bottom", fontsize=9, fontweight="bold")
+    plt.xticks(x, lnames, fontsize=10.5)
+    plt.ylim(0, max([r["mae"] for r in it_loss_rows + sm_loss_rows]) * 1.18)
+    plt.title("SO SÁNH CÁC HÀM TỔN THẤT TRÊN FOLD 2 — iTRANSFORMER vs S-MAMBA", fontsize=11.5, fontweight="bold", pad=10)
     plt.ylabel("Validation MAE (MW)", fontsize=11)
-    plt.grid(axis='y', linestyle=':', alpha=0.6)
+    plt.grid(axis="y", ls=":", alpha=0.6)
+    plt.legend(frameon=True)
     plt.tight_layout()
     p2 = os.path.join(OUT_DIR, "tuning_loss_function_comparison.png")
-    plt.savefig(p2, dpi=200)
-    plt.close()
+    plt.savefig(p2, dpi=220); plt.close()
 
-    # 3. Biểu đồ Lookback Window
-    plt.figure(figsize=(9, 5))
-    lookbacks = [f"L = {r['lookback_window']}h" for r in lookback_results]
-    mae_lookbacks = [r["mae"] for r in lookback_results]
-    times_lookbacks = [r["training_time_s"] for r in lookback_results]
-
-    fig, ax1 = plt.subplots(figsize=(9, 5))
-    ax1.plot(lookbacks, mae_lookbacks, 'o-', color='#e67e22', linewidth=2.2, markersize=8, label='Validation MAE (MW)')
-    ax1.set_ylabel("Validation MAE (MW)", color='#e67e22', fontsize=11, fontweight='bold')
-    ax1.tick_params(axis='y', labelcolor='#e67e22')
-    ax1.grid(True, linestyle=':', alpha=0.6)
-
-    ax2 = ax1.twinx()
-    ax2.bar(lookbacks, times_lookbacks, width=0.3, alpha=0.3, color='#34495e', label='Thời gian huấn luyện (giây)')
-    ax2.set_ylabel("Thời gian huấn luyện (giây)", color='#34495e', fontsize=11)
-    ax2.tick_params(axis='y', labelcolor='#34495e')
-
-    plt.title("KHẢO SÁT ĐỘ DÀI CỬA SỔ QUAN SÁT (LOOKBACK WINDOW L) CHO S-MAMBA", fontsize=12, fontweight='bold', pad=10)
-    fig.tight_layout()
+    plt.figure(figsize=(9.5, 5))
+    ls_x = [12, 24, 48, 72]
+    plt.plot(ls_x, [r["mae"] for r in it_lookback_rows], "s--", color="#2980b9", lw=2.2, ms=8, label="iTransformer Val MAE (MW)")
+    plt.plot(ls_x, [r["mae"] for r in sm_lookback_rows], "o-", color="#27ae60", lw=2.4, ms=8, label="S-Mamba Val MAE (MW)")
+    plt.xticks(ls_x, ["L=12h\n(Nửa ngày)", "L=24h\n(1 ngày)", "L=48h\n(2 ngày)", "L=72h\n(3 ngày)"])
+    plt.title("KHẢO SÁT ĐỘ DÀI CỬA SỔ LOOKBACK (L) TRÊN FOLD 2 — iTRANSFORMER vs S-MAMBA", fontsize=11.5, fontweight="bold", pad=10)
+    plt.xlabel("Độ dài cửa sổ quan sát L (Giờ)", fontsize=11)
+    plt.ylabel("Validation MAE (MW)", fontsize=11)
+    plt.grid(True, ls=":", alpha=0.6)
+    plt.legend(frameon=True)
+    plt.tight_layout()
     p3 = os.path.join(OUT_DIR, "tuning_lookback_window_ablation.png")
-    plt.savefig(p3, dpi=200)
-    plt.close()
+    plt.savefig(p3, dpi=220); plt.close()
 
-    # 4. Heatmap XGBoost
+    best_mcw = best_xgb["min_child_weight"]
+    df_xgb_hm = pd.DataFrame([r for r in xgb_grid_rows if r["min_child_weight"] == best_mcw])
+    piv = df_xgb_hm.pivot(index="max_depth", columns="learning_rate", values="mae")
     plt.figure(figsize=(9, 5))
-    pivot_mae = pd.DataFrame(xgb_results).pivot(index='max_depth', columns='learning_rate', values='mae')
-    im = plt.imshow(pivot_mae.values, cmap='YlGn_r', aspect='auto')
-    plt.colorbar(im, label='Validation MAE (MW)')
-    plt.xticks(range(len(xgb_lr_grid)), [str(x) for x in xgb_lr_grid])
-    plt.yticks(range(len(xgb_depth_grid)), [f"Depth {d}" for d in xgb_depth_grid])
+    im = plt.imshow(piv.values, cmap="YlGn_r", aspect="auto")
+    plt.colorbar(im, label="Validation MAE (MW)")
+    plt.xticks(range(len(piv.columns)), [str(x) for x in piv.columns])
+    plt.yticks(range(len(piv.index)), [f"Depth {d}" for d in piv.index])
     plt.xlabel("Learning Rate", fontsize=11)
     plt.ylabel("Tree Max Depth", fontsize=11)
-    for i in range(len(xgb_depth_grid)):
-        for j in range(len(xgb_lr_grid)):
-            val = pivot_mae.values[i, j]
-            plt.text(j, i, f"{val:,.1f}\nMW", ha="center", va="center", color="black" if val > 780 else "white", fontweight='bold', fontsize=9)
-    plt.title("MA TRẬN DÒ TÌM SIÊU THAM SỐ XGBOOST (GRID SEARCH VALIDATION MAE)", fontsize=12, fontweight='bold', pad=10)
+    for i in range(len(piv.index)):
+        for j in range(len(piv.columns)):
+            val = piv.values[i, j]
+            plt.text(j, i, f"{val:,.1f}\nMW", ha="center", va="center",
+                     color="black" if val > np.median(piv.values) else "white", fontweight="bold", fontsize=9.5)
+    plt.title(f"MA TRẬN DÒ TÌM SIÊU THAM SỐ XGBOOST SẠCH (mcw={best_mcw}, FOLD 2 VAL MAE)", fontsize=11.5, fontweight="bold", pad=10)
     plt.tight_layout()
     p4 = os.path.join(OUT_DIR, "tuning_xgboost_grid_heatmap.png")
-    plt.savefig(p4, dpi=200)
-    plt.close()
+    plt.savefig(p4, dpi=220); plt.close()
 
-    print(f"\n>>> Hoàn thành toàn bộ! Đã lưu 4 biểu đồ chứng minh thực nghiệm:")
-    print(f"  1. {p1}")
-    print(f"  2. {p2}")
-    print(f"  3. {p3}")
-    print(f"  4. {p4}")
+    print(">>> ĐÃ XUẤT 4 BIỂU ĐỒ TUNING MỚI SANG data_exports/ml_results & ARTIFACT DIR!", flush=True)
+    print("=" * 88, flush=True)
+    print("HOÀN TẤT KIỂM CHỨNG CHỌN BIẾN & DÒ SIÊU THAM SỐ SẠCH!", flush=True)
+    print("=" * 88, flush=True)
 
 
 if __name__ == "__main__":

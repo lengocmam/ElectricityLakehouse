@@ -1,10 +1,3 @@
-"""S4D (ban cheo cua S4) va mo hinh du bao chuoi thoi gian.
-
-S4D thay ma tran A kieu NPLR bang ma tran cheo phuc (Gu et al., 2022, arXiv 2206.11893),
-don gian hon nhieu nhung giu nguyen y tuong: hai goc nhin (tich chap / de quy) cua cung mot SSM.
-
-Chay  python models.py  de kiem tra: ket qua tich chap == ket qua de quy (giong phep tinh tay).
-"""
 import math
 import torch
 import torch.nn as nn
@@ -12,8 +5,6 @@ import torch.nn.functional as F
 
 
 def _anchor(t, H, kind):
-    """Moc neo trong khong gian da chuan hoa cua cua so: 'last' = gia tri hom nay, 'week' = cung thu tuan truoc
-    (giong seasonal naive 7 ngay). Mo hinh chi hoc PHAN LECH so voi moc neo."""
     if kind == "last":
         return t[:, -1:].expand(-1, H)
     if kind == "week":
@@ -23,7 +14,6 @@ def _anchor(t, H, kind):
 
 
 class S4DKernel(nn.Module):
-    """Tinh kernel tich chap K (H, L) tu cac tham so SSM cheo phuc (ZOH)."""
 
     def __init__(self, d_model, d_state=64, dt_min=0.01, dt_max=0.5):
         super().__init__()
@@ -33,22 +23,22 @@ class S4DKernel(nn.Module):
         self.C = nn.Parameter(torch.view_as_real(C))
         self.log_dt = nn.Parameter(log_dt)
         self.log_A_real = nn.Parameter(torch.log(0.5 * torch.ones(H, N)))
-        self.A_imag = nn.Parameter(math.pi * torch.arange(N).float().repeat(H, 1))  # S4D-Lin
+        self.A_imag = nn.Parameter(math.pi * torch.arange(N).float().repeat(H, 1))
         for p in (self.log_dt, self.log_A_real, self.A_imag):
-            p._no_wd = True  # tham so SSM: khong weight decay
+            p._no_wd = True
 
     def discretize(self):
-        dt = torch.exp(self.log_dt)                                   # (H)
-        A = -torch.exp(self.log_A_real) + 1j * self.A_imag            # (H, N)
+        dt = torch.exp(self.log_dt)
+        A = -torch.exp(self.log_A_real) + 1j * self.A_imag
         dtA = A * dt.unsqueeze(-1)
         A_bar = torch.exp(dtA)
-        C = torch.view_as_complex(self.C) * (A_bar - 1.0) / A         # da gom B_bar
+        C = torch.view_as_complex(self.C) * (A_bar - 1.0) / A
         return dtA, A_bar, C
 
     def forward(self, L):
         dtA, _, C = self.discretize()
-        K = dtA.unsqueeze(-1) * torch.arange(L, device=dtA.device)    # (H, N, L)
-        return 2 * torch.einsum("hn,hnl->hl", C, torch.exp(K)).real   # (H, L)
+        K = dtA.unsqueeze(-1) * torch.arange(L, device=dtA.device)
+        return 2 * torch.einsum("hn,hnl->hl", C, torch.exp(K)).real
 
 
 class S4D(nn.Module):
@@ -60,10 +50,10 @@ class S4D(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.out = nn.Sequential(nn.Conv1d(d_model, 2 * d_model, 1), nn.GLU(dim=-2))
 
-    def forward(self, u):                       # u: (B, H, L)
+    def forward(self, u):
         L = u.size(-1)
         k = self.kernel(L)
-        k_f = torch.fft.rfft(k, n=2 * L)        # chap bang FFT (dem 0 de tranh chap vong)
+        k_f = torch.fft.rfft(k, n=2 * L)
         u_f = torch.fft.rfft(u, n=2 * L)
         y = torch.fft.irfft(u_f * k_f, n=2 * L)[..., :L]
         y = y + u * self.D.unsqueeze(-1)
@@ -77,17 +67,13 @@ class S4Block(nn.Module):
         self.s4 = S4D(d_model, d_state, dropout, dt_min, dt_max)
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, x):                       # x: (B, L, H)
+    def forward(self, x):
         z = self.norm(x).transpose(1, 2)
         z = self.s4(z).transpose(1, 2)
         return x + self.drop(z)
 
 
 class S4Forecaster(nn.Module):
-    """x (B, L, F) voi kenh 0 la target -> du bao H buoc ke tiep cua target.
-
-    Chuan hoa theo tung cua so (kieu RevIN) chi cho kenh target de giam anh huong xu huong/lech phan phoi.
-    """
 
     def __init__(self, n_feat, horizon, d_model=64, n_layers=3, d_state=64,
                  dropout=0.1, dt_min=0.01, dt_max=0.5, n_future=0, anchor="none"):
@@ -97,7 +83,7 @@ class S4Forecaster(nn.Module):
         self.blocks = nn.ModuleList(
             [S4Block(d_model, d_state, dropout, dt_min, dt_max) for _ in range(n_layers)])
         self.norm = nn.LayerNorm(d_model)
-        if n_future:   # dau ra nhan them dac trung biet truoc cua H ngay can du bao (lich, ngay le)
+        if n_future:
             self.head = nn.Sequential(nn.Linear(d_model + horizon * n_future, d_model), nn.GELU(),
                                       nn.Dropout(dropout), nn.Linear(d_model, horizon))
         else:
@@ -114,12 +100,11 @@ class S4Forecaster(nn.Module):
         last = self.norm(h)[:, -1]
         if self.n_future:
             last = torch.cat([last, fut.flatten(1)], dim=1)
-        out = self.head(last) + _anchor(t.squeeze(-1), self.horizon, self.anchor)   # (B, H)
+        out = self.head(last) + _anchor(t.squeeze(-1), self.horizon, self.anchor)
         return out * s.squeeze(-1) + m.squeeze(-1)
 
 
 def _norm0(x):
-    """Chuan hoa kieu RevIN cho kenh target (kenh 0) theo tung cua so."""
     t = x[..., 0]
     m = t.mean(1, keepdim=True)
     s = t.std(1, keepdim=True) + 1e-3
@@ -127,8 +112,6 @@ def _norm0(x):
 
 
 class _Mamba(nn.Module):
-    """Khoi Mamba (selective SSM, Gu & Dao 2023) viet thuan PyTorch, quet tuan tu (chay duoc tren CPU, khong can mamba-ssm/CUDA).
-    Do dai chuoi o day la SO BIEN (token bien), nen vong lap ngan."""
 
     def __init__(self, d_model, d_state=16, expand=2, d_conv=4):
         super().__init__()
@@ -146,19 +129,22 @@ class _Mamba(nn.Module):
         with torch.no_grad():
             self.dt_proj.bias.copy_(dt + torch.log(-torch.expm1(-dt)))
 
-    def forward(self, u):                                    # u: (B, T, D)
+    def forward(self, u):
         Bsz, T, _ = u.shape
         x, z = self.in_proj(u).chunk(2, dim=-1)
         x = F.silu(self.conv(x.transpose(1, 2))[..., :T].transpose(1, 2))
         dt, Bm, Cm = torch.split(self.x_proj(x), [self.dt_rank, self.d_state, self.d_state], dim=-1)
-        dt = F.softplus(self.dt_proj(dt))                    # (B, T, d_inner)
-        A = -torch.exp(self.A_log)                           # (d_inner, d_state)
+        dt = F.softplus(self.dt_proj(dt))
+        A = -torch.exp(self.A_log)
+        dt_t = dt.transpose(0, 1).contiguous()
+        dtx_t = (dt * x).transpose(0, 1).contiguous()
+        B_t = Bm.transpose(0, 1).contiguous()
+        C_t = Cm.transpose(0, 1).contiguous()
         h = x.new_zeros(Bsz, self.d_inner, self.d_state)
         ys = []
         for t in range(T):
-            dA = torch.exp(dt[:, t, :, None] * A)
-            h = dA * h + dt[:, t, :, None] * Bm[:, t, None, :] * x[:, t, :, None]
-            ys.append((h * Cm[:, t, None, :]).sum(-1))
+            h = torch.exp(dt_t[t].unsqueeze(-1) * A) * h + dtx_t[t].unsqueeze(-1) * B_t[t].unsqueeze(1)
+            ys.append((h * C_t[t].unsqueeze(1)).sum(-1))
         y = torch.stack(ys, dim=1) + x * self.D
         return self.out_proj(y * F.silu(z))
 
@@ -171,16 +157,13 @@ class _SMLayer(nn.Module):
         self.ff = nn.Sequential(nn.Linear(d_model, 2 * d_model), nn.GELU(), nn.Dropout(dropout), nn.Linear(2 * d_model, d_model))
         self.drop = nn.Dropout(dropout)
 
-    def forward(self, tok):                                  # tok: (B, n_bien, D)
-        both = self.fwd(tok) + self.bwd(tok.flip(1)).flip(1)  # quet hai chieu qua cac bien
+    def forward(self, tok):
+        both = self.fwd(tok) + self.bwd(tok.flip(1)).flip(1)
         tok = self.n1(tok + self.drop(both))
         return self.n2(tok + self.drop(self.ff(tok)))
 
 
 class SMamba(nn.Module):
-    """S-Mamba (Wang et al. 2024, arXiv 2403.11144), ban tu cai dat gon: moi bien -> 1 token (embedding tuyen tinh toan chuoi),
-    cac lop Mamba hai chieu quet QUA CAC BIEN de hoc tuong quan giua cac bien, lay token cua bien target lam dau ra.
-    Co the noi them dac trung biet truoc (lich, ngay le) cua H ngay can du bao."""
 
     def __init__(self, n_feat, lookback, horizon, d_model=64, n_layers=2, d_state=16, dropout=0.1, n_future=0, anchor="none"):
         super().__init__()
@@ -196,20 +179,60 @@ class SMamba(nn.Module):
 
     def forward(self, x, fut=None):
         t, m, s = _norm0(x)
-        xs = torch.cat([t.unsqueeze(-1), x[..., 1:]], dim=-1)          # (B, L, F)
-        tok = self.embed(xs.transpose(1, 2))                           # (B, F, D)
+        xs = torch.cat([t.unsqueeze(-1), x[..., 1:]], dim=-1)
+        tok = self.embed(xs.transpose(1, 2))
         for layer in self.layers:
             tok = layer(tok)
-        z = self.norm(tok)[:, 0]                                       # token cua bien target
+        z = self.norm(tok)[:, 0]
+        if self.n_future:
+            z = torch.cat([z, fut.flatten(1)], dim=1)
+        return (self.head(z) + _anchor(t, self.horizon, self.anchor)) * s + m
+
+
+class iTransformer(nn.Module):
+
+    def __init__(self, n_feat, lookback, horizon, d_model=32, n_layers=2, n_heads=4, dropout=0.1,
+                 n_future=0, anchor="none", norm_first=False):
+        super().__init__()
+        self.n_future, self.anchor, self.horizon = n_future, anchor, horizon
+        self.embed = nn.Linear(lookback, d_model)
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=n_heads,
+            dim_feedforward=2 * d_model,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=norm_first,
+        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=n_layers)
+        self.norm = nn.LayerNorm(d_model)
+        if n_future:
+            self.head = nn.Sequential(
+                nn.Linear(d_model + horizon * n_future, d_model), nn.GELU(), nn.Dropout(dropout),
+                nn.Linear(d_model, horizon)
+            )
+        else:
+            self.head = nn.Linear(d_model, horizon)
+
+    def forward(self, x, fut=None):
+        t, m, s = _norm0(x)
+        xs = torch.cat([t.unsqueeze(-1), x[..., 1:]], dim=-1)
+        tok = self.embed(xs.transpose(1, 2))
+        tok = self.encoder(tok)
+        z = self.norm(tok)[:, 0]
         if self.n_future:
             z = torch.cat([z, fut.flatten(1)], dim=1)
         return (self.head(z) + _anchor(t, self.horizon, self.anchor)) * s + m
 
 
 def build_model(name, n_feat, horizon, lookback, a):
-    """a: namespace tham so cho s4d va smamba."""
     if name == "s4d":
         return S4Forecaster(n_feat, horizon, a.d_model, a.n_layers, a.d_state, a.dropout, a.dt_min, a.dt_max,
+                            n_future=getattr(a, "n_future", 0), anchor=getattr(a, "anchor", "none"))
+    if name == "itransformer":
+        return iTransformer(n_feat, lookback, horizon, d_model=a.d_model, n_layers=a.n_layers,
+                            n_heads=getattr(a, "n_heads", 4), dropout=a.dropout,
                             n_future=getattr(a, "n_future", 0), anchor=getattr(a, "anchor", "none"))
     if name == "smamba":
         return SMamba(n_feat, lookback, horizon, d_model=a.d_model, n_layers=a.n_layers, d_state=a.d_state,
@@ -218,15 +241,12 @@ def build_model(name, n_feat, horizon, lookback, a):
 
 @torch.no_grad()
 def check_recurrence(d_model=3, d_state=8, L=24, seed=0):
-    """Kiem tra: tich chap (train) va de quy (suy luan) cho cung ket qua."""
     torch.manual_seed(seed)
     ker = S4DKernel(d_model, d_state)
-    K = ker(L)                                           # (H, L)
-    _, A_bar, C = ker.discretize()                       # C da gom B_bar
+    K = ker(L)
+    _, A_bar, C = ker.discretize()
     u = torch.randn(d_model, L)
-    # dang tich chap: y[t] = sum_j K[j] * u[t-j]
     y_conv = torch.stack([sum(K[:, j] * u[:, t - j] for j in range(t + 1)) for t in range(L)], dim=1)
-    # dang de quy: x_t = A_bar * x_{t-1} + u_t ;  y_t = 2 Re(C . x_t)
     x = torch.zeros(d_model, d_state // 2, dtype=torch.cfloat)
     ys = []
     for t in range(L):
