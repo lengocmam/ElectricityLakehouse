@@ -33,7 +33,7 @@ JOIN iceberg.gold.dim_date d ON l.date_key = d.date_key
 JOIN iceberg.gold.dim_time t ON l.time_key = t.time_key
 WHERE l.region_key IN (1, 2, 3);
 
--- 3. v_capacity_daily: Daily capacity and peak available dispatchable capacity
+-- 3. v_capacity_daily: Daily available peak capacity combining power_daily and observed 365-day hourly peak per source
 CREATE OR REPLACE VIEW iceberg.gold.v_capacity_daily AS
 WITH period_totals AS (
     SELECT 
@@ -62,18 +62,41 @@ WITH period_totals AS (
             WHEN LOWER(generation_source) LIKE '%gió%' THEN 'Gió'
             ELSE 'Khác'
         END
+),
+daily_pd AS (
+    SELECT
+        date_value,
+        source_group,
+        MAX(period_mw) AS pd_peak_mw
+    FROM period_totals
+    GROUP BY date_value, source_group
+),
+hourly_peak_by_source AS (
+    SELECT
+        CASE 
+            WHEN LOWER(s.source_name) LIKE '%than%' THEN 'Than'
+            WHEN LOWER(s.source_name) LIKE '%khí%' THEN 'Khí'
+            WHEN LOWER(s.source_name) LIKE '%thủy điện%' THEN 'Thủy điện'
+            WHEN LOWER(s.source_name) LIKE '%mặt trời%' OR LOWER(s.source_name) LIKE '%đmt%' THEN 'Mặt trời'
+            WHEN LOWER(s.source_name) LIKE '%gió%' THEN 'Gió'
+            ELSE 'Khác'
+        END AS source_group,
+        MAX(hourly_mw) AS observed_cap_mw
+    FROM (
+        SELECT date_key, time_key, energy_source_key, SUM(generation_power_mw) AS hourly_mw
+        FROM iceberg.gold.fact_generation_power_hourly
+        GROUP BY date_key, time_key, energy_source_key
+    ) x
+    JOIN iceberg.gold.dim_energy_source s ON x.energy_source_key = s.energy_source_key
+    GROUP BY 1
 )
 SELECT 
-    date_value,
-    source_group,
-    -- available_mw is the evening peak available capacity (or midday if evening is 0, like solar)
-    COALESCE(
-        NULLIF(MAX(CASE WHEN period = 'evening_peak' THEN period_mw ELSE 0 END), 0),
-        MAX(period_mw)
-    ) AS available_mw,
-    MAX(period_mw) AS capacity_mw
-FROM period_totals
-GROUP BY date_value, source_group;
+    d.date_value,
+    d.source_group,
+    GREATEST(d.pd_peak_mw, COALESCE(h.observed_cap_mw, d.pd_peak_mw)) AS available_mw,
+    GREATEST(d.pd_peak_mw, COALESCE(h.observed_cap_mw, d.pd_peak_mw)) AS capacity_mw
+FROM daily_pd d
+LEFT JOIN hourly_peak_by_source h ON d.source_group = h.source_group;
 
 -- 4. v_gen_hourly: Measured hourly dispatch generation directly from fact_generation_power_hourly
 CREATE OR REPLACE VIEW iceberg.gold.v_gen_hourly AS

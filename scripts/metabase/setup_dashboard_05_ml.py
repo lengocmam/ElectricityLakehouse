@@ -45,19 +45,23 @@ DASHBOARD_NAME = "05. Lập Lịch Điều Độ Ngày Tới & Cảnh Báo Đư�
 DASHBOARD_DESC = (
     "Lập phương thức vận hành ngày tới (Day-Ahead Dispatch D -> D+1): "
     "Chọn ngày hôm nay D, hệ thống tự động tính toán và hiển thị toàn bộ 24 giờ ngày mai D+1. "
-    "Dự báo phụ tải bằng S-Mamba, S4D, XGBoost vs Naive, dải Conformal 90% và Cơ cấu Cung - Cầu."
+    "Dự báo phụ tải bằng bộ 3 mô hình V2 (S-Mamba, iTransformer, XGBoost Diff-1 vs Naive), "
+    "dải dự phòng quay động Hour-Conditioned Locally-Weighted ACI 90% và Cơ cấu Cung - Cầu."
 )
 
 TARGET_DATE_CTE = """
-WITH target AS (
+WITH latest_day AS (
+    SELECT MAX(date_value) AS max_d FROM gold.v_ml_day_ahead_dispatch
+),
+target AS (
     SELECT 
         COALESCE(
             NULL [[ , CAST({{selected_date}} AS DATE) ]],
-            DATE '2026-08-14'
+            date_add('day', -1, (SELECT max_d FROM latest_day))
         ) AS today_date,
         date_add('day', 1, COALESCE(
             NULL [[ , CAST({{selected_date}} AS DATE) ]],
-            DATE '2026-08-14'
+            date_add('day', -1, (SELECT max_d FROM latest_day))
         )) AS tomorrow_date
 )
 """.strip()
@@ -122,16 +126,15 @@ def deploy_dashboard_05(base_url=None, user=None, password=None):
             "col": 12, "row": 0, "size_x": 6, "size_y": 4
         },
         {
-            "name": "D5-4. Dự phòng công suất Conformal 90%",
-            "desc": "Bán kính khoảng tin cậy Conformal Prediction 90% (MW) bảo đảm an toàn toán học cho kỹ sư điều độ A0.",
+            "name": "D5-4. Dự phòng công suất Hour-ACI 90%",
+            "desc": "Bán kính khoảng tin cậy trung bình theo khung giờ Hour-Conditioned Locally-Weighted ACI 90% (MW) bảo đảm an toàn toán học cho kỹ sư điều độ A0.",
             "display": "scalar",
             "sql": f"""
                 {TARGET_DATE_CTE}
                 SELECT 
-                    1460 AS "Dự phòng quay (±MW)"
+                    ROUND(AVG(ban_kinh_conformal_90_mw)) AS "Dự phòng quay Hour-ACI (±MW)"
                 FROM gold.v_ml_day_ahead_dispatch
                 WHERE date_value = (SELECT tomorrow_date FROM target)
-                LIMIT 1
             """,
             "viz": {},
             "col": 18, "row": 0, "size_x": 6, "size_y": 4
@@ -142,7 +145,7 @@ def deploy_dashboard_05(base_url=None, user=None, password=None):
         # ======================================================================
         {
             "name": "D5-5. Đối chuẩn dự báo phụ tải 24h",
-            "desc": "Đường cong 24 giờ: Thực tế EVN vs Dự báo S-Mamba vs S4D vs XGBoost vs Kinh nghiệm Tuần trước (Naive) và Dải tin cậy Conformal 90%.",
+            "desc": "Đường cong 24 giờ: Thực tế EVN vs Dự báo S-Mamba vs iTransformer vs XGBoost Diff-1 vs Kinh nghiệm Tuần trước (Naive) và Dải tin cậy động Hour-ACI 90%.",
             "display": "line",
             "sql": f"""
                 {TARGET_DATE_CTE}
@@ -150,11 +153,11 @@ def deploy_dashboard_05(base_url=None, user=None, password=None):
                     hour_str AS "Giờ",
                     ROUND(phu_tai_thuc_te_mw) AS "Thực tế EVN",
                     ROUND(du_bao_smamba_mw) AS "Dự báo S-Mamba",
-                    ROUND(du_bao_s4d_mw) AS "Dự báo S4D",
-                    ROUND(du_bao_xgboost_mw) AS "Dự báo XGBoost",
+                    ROUND(du_bao_itransformer_mw) AS "Dự báo iTransformer",
+                    ROUND(du_bao_xgboost_mw) AS "Dự báo XGBoost Diff-1",
                     ROUND(kinh_nghiem_tuan_truoc_mw) AS "Kinh nghiệm Tuần trước",
-                    ROUND(gioi_han_duoi_90_mw) AS "Giới hạn dưới 90%",
-                    ROUND(gioi_han_tren_90_mw) AS "Giới hạn trên 90%"
+                    ROUND(gioi_han_duoi_90_mw) AS "Giới hạn dưới Hour-ACI 90%",
+                    ROUND(gioi_han_tren_90_mw) AS "Giới hạn trên Hour-ACI 90%"
                 FROM gold.v_ml_day_ahead_dispatch
                 WHERE date_value = (SELECT tomorrow_date FROM target)
                 ORDER BY hour_of_day
@@ -162,17 +165,17 @@ def deploy_dashboard_05(base_url=None, user=None, password=None):
             "viz": {
                 "graph.dimensions": ["Giờ"],
                 "graph.metrics": [
-                    "Thực tế EVN", "Dự báo S-Mamba", "Dự báo S4D", "Dự báo XGBoost",
-                    "Kinh nghiệm Tuần trước", "Giới hạn dưới 90%", "Giới hạn trên 90%"
+                    "Thực tế EVN", "Dự báo S-Mamba", "Dự báo iTransformer", "Dự báo XGBoost Diff-1",
+                    "Kinh nghiệm Tuần trước", "Giới hạn dưới Hour-ACI 90%", "Giới hạn trên Hour-ACI 90%"
                 ],
                 "series_settings": {
                     "Thực tế EVN": {"color": "#0F172A", "line.width": 3},
                     "Dự báo S-Mamba": {"color": "#10B981", "line.width": 2.5},
-                    "Dự báo S4D": {"color": "#0284C7", "line.width": 2},
-                    "Dự báo XGBoost": {"color": "#F59E0B", "line.width": 2},
+                    "Dự báo iTransformer": {"color": "#0284C7", "line.width": 2},
+                    "Dự báo XGBoost Diff-1": {"color": "#F59E0B", "line.width": 2},
                     "Kinh nghiệm Tuần trước": {"color": "#EF4444", "line.width": 2, "line.style": "dashed"},
-                    "Giới hạn dưới 90%": {"color": "#8B5CF6", "line.width": 1, "line.style": "dotted"},
-                    "Giới hạn trên 90%": {"color": "#8B5CF6", "line.width": 1, "line.style": "dotted"}
+                    "Giới hạn dưới Hour-ACI 90%": {"color": "#8B5CF6", "line.width": 1, "line.style": "dotted"},
+                    "Giới hạn trên Hour-ACI 90%": {"color": "#8B5CF6", "line.width": 1, "line.style": "dotted"}
                 }
             },
             "col": 0, "row": 4, "size_x": 24, "size_y": 9
@@ -290,7 +293,9 @@ def deploy_dashboard_05(base_url=None, user=None, password=None):
                     hour_str AS "Giờ",
                     ROUND(phu_tai_thuc_te_mw) AS "Thực tế (MW)",
                     ROUND(du_bao_smamba_mw) AS "S-Mamba (MW)",
+                    ROUND(du_bao_itransformer_mw) AS "iTransformer (MW)",
                     ROUND(sai_so_smamba_mw) AS "Lệch S-Mamba (MW)",
+                    ROUND(ban_kinh_conformal_90_mw) AS "Dự phòng ±90% (MW)",
                     ROUND(kinh_nghiem_tuan_truoc_mw) AS "Kinh nghiệm tuần trước (MW)",
                     ROUND(sai_so_naive_mw) AS "Lệch Naive (MW)",
                     ROUND(npt_nhiet_dien_than_mw) AS "Than (MW)",

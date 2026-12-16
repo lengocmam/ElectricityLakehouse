@@ -375,7 +375,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
                        ROUND(a.pmax_mw) AS "Pmax (MW)",
                        a.pmax_hour AS "Giờ Pmax",
                        ROUND(a.swing_mw) AS "Biên độ ΔP (MW)",
-                       ROUND(100.0 * a.mwh / NULLIF(c.capacity_mw * 24, 0), 1) AS "Hệ số sử dụng (%)",
+                       ROUND(100.0 * a.mwh / NULLIF(GREATEST(COALESCE(c.capacity_mw, 0), a.pmax_mw) * 24, 0), 1) AS "Hệ số sử dụng (%)",
                        CASE a.source_group
                          WHEN 'Than' THEN 'Nền' 
                          WHEN 'Khí' THEN 'Linh hoạt'

@@ -126,7 +126,7 @@ def deploy_dashboard_02(base_url=None, user=None, password=None):
         },
         {
             "name": "D2-2. Tiềm năng nắng gió 3 miền",
-            "desc": "So sánh tổng bức xạ mặt trời tích lũy (MJ/m²) và tốc độ gió cực đại (MAX m/s) giữa 3 miền trong ngày (Không dùng AVG).",
+            "desc": "So sánh tổng bức xạ mặt trời tích lũy trung bình trên mỗi trạm (MJ/m²/trạm) và tốc độ gió cực đại quy đổi chuẩn m/s giữa 3 miền trong ngày (tránh sai lệch do chênh lệch số trạm 18 Bắc vs 8 Trung/Nam).",
             "display": "row",
             "sql": f"""
                 {TARGET_WEATHER_CTE}
@@ -136,18 +136,18 @@ def deploy_dashboard_02(base_url=None, user=None, password=None):
                         WHEN 2 THEN 'Miền Trung'
                         WHEN 3 THEN 'Miền Nam'
                     END AS "Khu Vực",
-                    ROUND(SUM(w.shortwave_radiation * 3600 / 1000000.0), 1) AS "Bức Xạ Tích Lũy (MJ/m²)",
-                    ROUND(MAX(w.wind_speed_10m), 1) AS "Gió Cực Đại (m/s)"
+                    ROUND(SUM(w.shortwave_radiation * 3600 / 1000000.0) / NULLIF(COUNT(DISTINCT w.location_key), 0), 1) AS "Bức Xạ Tích Lũy (MJ/m²/trạm)",
+                    ROUND(MAX(w.wind_speed_10m) / 3.6, 1) AS "Gió Cực Đại (m/s)"
                 FROM gold.fact_weather_hourly w
                 JOIN gold.dim_location loc ON w.location_key = loc.location_key
                 JOIN target ON w.date_key = target.date_key
                 WHERE loc.region_key IN (1, 2, 3)
                 GROUP BY loc.region_key
-                ORDER BY "Bức Xạ Tích Lũy (MJ/m²)" DESC
+                ORDER BY "Bức Xạ Tích Lũy (MJ/m²/trạm)" DESC
             """,
             "viz": {
                 "graph.dimensions": ["Khu Vực"],
-                "graph.metrics": ["Bức Xạ Tích Lũy (MJ/m²)", "Gió Cực Đại (m/s)"],
+                "graph.metrics": ["Bức Xạ Tích Lũy (MJ/m²/trạm)", "Gió Cực Đại (m/s)"],
                 "graph.show_values": True
             },
             "col": 6, "row": 0, "size_x": 6, "size_y": 4,
@@ -189,16 +189,16 @@ def deploy_dashboard_02(base_url=None, user=None, password=None):
                 {TARGET_CTE}
                 SELECT 
                     CASE 
-                        WHEN s.source_name LIKE '%Thủy điện%' THEN '1. Thủy điện'
-                        WHEN s.source_name LIKE '%mặt trời%' OR s.source_name LIKE '%ĐMT%' THEN '2. Điện mặt trời'
-                        WHEN s.source_name LIKE '%Gió%' THEN '3. Điện gió'
+                        WHEN LOWER(s.source_name) LIKE '%thủy điện%' THEN '1. Thủy điện'
+                        WHEN LOWER(s.source_name) LIKE '%mặt trời%' OR LOWER(s.source_name) LIKE '%đmt%' THEN '2. Điện mặt trời'
+                        WHEN LOWER(s.source_name) LIKE '%gió%' THEN '3. Điện gió'
                     END AS "Nguồn Tự Nhiên",
                     ROUND(SUM(f.generation_power_mw)) AS "Sản Lượng (MWh)"
                 FROM gold.fact_generation_power_hourly f
                 JOIN gold.dim_energy_source s ON f.energy_source_key = s.energy_source_key
                 CROSS JOIN target
                 WHERE f.date_key = target.date_key
-                  AND (s.source_name LIKE '%Thủy điện%' OR s.source_name LIKE '%mặt trời%' OR s.source_name LIKE '%ĐMT%' OR s.source_name LIKE '%Gió%')
+                  AND (LOWER(s.source_name) LIKE '%thủy điện%' OR LOWER(s.source_name) LIKE '%mặt trời%' OR LOWER(s.source_name) LIKE '%đmt%' OR LOWER(s.source_name) LIKE '%gió%')
                 GROUP BY 1
                 ORDER BY "Sản Lượng (MWh)" DESC
             """,
@@ -266,9 +266,9 @@ def deploy_dashboard_02(base_url=None, user=None, password=None):
                 g AS (
                     SELECT 
                         f.time_key AS hour_val,
-                        ROUND(SUM(CASE WHEN s.source_name LIKE '%Thủy điện%' THEN f.generation_power_mw END)) AS hydro_mw,
-                        ROUND(SUM(CASE WHEN s.source_name LIKE '%mặt trời%' OR s.source_name LIKE '%ĐMT%' THEN f.generation_power_mw END)) AS solar_mw,
-                        ROUND(SUM(CASE WHEN s.source_name LIKE '%Gió%' THEN f.generation_power_mw END)) AS wind_mw
+                        ROUND(SUM(CASE WHEN LOWER(s.source_name) LIKE '%thủy điện%' THEN f.generation_power_mw END)) AS hydro_mw,
+                        ROUND(SUM(CASE WHEN LOWER(s.source_name) LIKE '%mặt trời%' OR LOWER(s.source_name) LIKE '%đmt%' THEN f.generation_power_mw END)) AS solar_mw,
+                        ROUND(SUM(CASE WHEN LOWER(s.source_name) LIKE '%gió%' THEN f.generation_power_mw END)) AS wind_mw
                     FROM gold.fact_generation_power_hourly f
                     JOIN gold.dim_energy_source s ON f.energy_source_key = s.energy_source_key
                     CROSS JOIN target
@@ -455,7 +455,7 @@ def deploy_dashboard_02(base_url=None, user=None, password=None):
                     JOIN gold.dim_energy_source s ON f.energy_source_key = s.energy_source_key
                     CROSS JOIN target
                     WHERE f.date_key = target.date_key
-                      AND (s.source_name LIKE '%mặt trời%' OR s.source_name LIKE '%ĐMT%')
+                      AND (LOWER(s.source_name) LIKE '%mặt trời%' OR LOWER(s.source_name) LIKE '%đmt%')
                       AND f.time_key BETWEEN 7 AND 17
                     GROUP BY f.time_key
                 )

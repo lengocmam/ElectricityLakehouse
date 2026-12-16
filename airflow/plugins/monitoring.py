@@ -199,6 +199,48 @@ def init_monitoring_tables():
                         updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
                     );
 
+                    -- 5b. ML Model Registry (Champion vs Challenger lifecycle)
+                    CREATE TABLE IF NOT EXISTS ml_model_registry (
+                        registry_id SERIAL PRIMARY KEY,
+                        model_version VARCHAR(64) NOT NULL UNIQUE,
+                        model_name VARCHAR(64) NOT NULL DEFAULT 'smamba_ensemble_v2',
+                        run_id VARCHAR(150),
+                        train_start_date DATE,
+                        train_end_date DATE,
+                        calib_hours INT,
+                        val_hours INT,
+                        val_mae_smamba DOUBLE PRECISION,
+                        val_rmse_smamba DOUBLE PRECISION,
+                        val_wape_smamba DOUBLE PRECISION,
+                        val_mae_itransformer DOUBLE PRECISION,
+                        val_mae_xgboost DOUBLE PRECISION,
+                        aci_coverage_pct DOUBLE PRECISION,
+                        aci_mpiw_mw DOUBLE PRECISION,
+                        s3_uri TEXT NOT NULL,
+                        status VARCHAR(32) NOT NULL DEFAULT 'CHALLENGER',
+                        is_champion BOOLEAN NOT NULL DEFAULT FALSE,
+                        promotion_note TEXT,
+                        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_ml_registry_champion ON ml_model_registry(is_champion, created_at DESC);
+
+                    -- 5c. ML Daily Drift Monitoring metrics
+                    CREATE TABLE IF NOT EXISTS ml_drift_metrics (
+                        drift_id SERIAL PRIMARY KEY,
+                        eval_date DATE NOT NULL UNIQUE,
+                        model_version VARCHAR(64) NOT NULL,
+                        window_hours INT NOT NULL DEFAULT 168,
+                        mae_7d DOUBLE PRECISION,
+                        rmse_7d DOUBLE PRECISION,
+                        wape_7d DOUBLE PRECISION,
+                        aci_coverage_7d DOUBLE PRECISION,
+                        aci_mpiw_7d DOUBLE PRECISION,
+                        drift_detected BOOLEAN NOT NULL DEFAULT FALSE,
+                        drift_reason TEXT,
+                        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+                    );
+                    CREATE INDEX IF NOT EXISTS idx_ml_drift_date ON ml_drift_metrics(eval_date DESC);
+
                     -- 6. Reconciliation view for incomplete or abnormal audits
                     DROP VIEW IF EXISTS v_incomplete_task_audits;
                     CREATE VIEW v_incomplete_task_audits AS

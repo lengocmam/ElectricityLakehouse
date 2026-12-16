@@ -106,15 +106,15 @@ def deploy_dashboard_seasonal(base_url=None, user=None, password=None):
         },
         {
             "name": "D3-2. Chu kỳ bức xạ mặt trời",
-            "desc": "So sánh tổng bức xạ mặt trời tích lũy (MJ/m²) của 3 miền Bắc - Trung - Nam theo 12 tháng. Làm rõ: Miền Trung & Nam nắng dồi dào quanh năm, Miền Bắc suy giảm mùa đông xuân do mây mù.",
+            "desc": "So sánh tổng bức xạ mặt trời tích lũy trung bình trên mỗi trạm (MJ/m²/trạm) của 3 miền Bắc - Trung - Nam theo 12 tháng (chuẩn hóa theo số trạm mỗi miền). Làm rõ: Miền Trung & Nam nắng dồi dào quanh năm, Miền Bắc suy giảm mùa đông xuân do mây mù.",
             "display": "line",
             "sql": f"""
                 {YEAR_CTE}
                 SELECT 
                     'Tháng ' || LPAD(CAST(d.month AS VARCHAR), 2, '0') AS "Tháng",
-                    ROUND(SUM(CASE WHEN loc.region_key = 1 THEN f.shortwave_radiation_sum END), 1) AS "Bức Xạ Miền Bắc (MJ/m²)",
-                    ROUND(SUM(CASE WHEN loc.region_key = 2 THEN f.shortwave_radiation_sum END), 1) AS "Bức Xạ Miền Trung (MJ/m²)",
-                    ROUND(SUM(CASE WHEN loc.region_key = 3 THEN f.shortwave_radiation_sum END), 1) AS "Bức Xạ Miền Nam (MJ/m²)"
+                    ROUND(SUM(CASE WHEN loc.region_key = 1 THEN f.shortwave_radiation_sum END) / NULLIF(COUNT(DISTINCT CASE WHEN loc.region_key = 1 THEN f.location_key END), 0), 1) AS "Bức Xạ Miền Bắc (MJ/m²)",
+                    ROUND(SUM(CASE WHEN loc.region_key = 2 THEN f.shortwave_radiation_sum END) / NULLIF(COUNT(DISTINCT CASE WHEN loc.region_key = 2 THEN f.location_key END), 0), 1) AS "Bức Xạ Miền Trung (MJ/m²)",
+                    ROUND(SUM(CASE WHEN loc.region_key = 3 THEN f.shortwave_radiation_sum END) / NULLIF(COUNT(DISTINCT CASE WHEN loc.region_key = 3 THEN f.location_key END), 0), 1) AS "Bức Xạ Miền Nam (MJ/m²)"
                 FROM gold.fact_weather_daily f
                 JOIN gold.dim_date d ON f.date_key = d.date_key
                 JOIN gold.dim_location loc ON f.location_key = loc.location_key
@@ -131,7 +131,7 @@ def deploy_dashboard_seasonal(base_url=None, user=None, password=None):
                     "Bức Xạ Miền Nam (MJ/m²)"
                 ],
                 "graph.x_axis.title_text": "Các Tháng Trong Năm",
-                "graph.y_axis.title_text": "Tổng Bức Xạ Tích Lũy (MJ/m²)"
+                "graph.y_axis.title_text": "Tổng Bức Xạ Tích Lũy / Trạm (MJ/m²)"
             },
             "col": 12, "row": 0, "size_x": 12, "size_y": 8,
             "has_year_filter": True
@@ -142,15 +142,15 @@ def deploy_dashboard_seasonal(base_url=None, user=None, password=None):
         # ======================================================================
         {
             "name": "D3-3. Lệch pha mùa lũ 3 miền",
-            "desc": "So sánh lượng mưa tích lũy (mm) 3 miền. Minh chứng quy luật địa lý: Miền Bắc đỉnh lũ mùa Hè (T6-T8), Miền Trung đỉnh lũ bão muộn (T9-T11).",
+            "desc": "So sánh lượng mưa tích lũy chuẩn hóa theo trạm (mm/trạm) của 3 miền. Minh chứng quy luật địa lý: Miền Bắc đỉnh lũ mùa Hè (T6-T8), Miền Trung đỉnh lũ bão muộn (T9-T11).",
             "display": "bar",
             "sql": f"""
                 {YEAR_CTE}
                 SELECT 
                     'Tháng ' || LPAD(CAST(d.month AS VARCHAR), 2, '0') AS "Tháng",
-                    ROUND(SUM(CASE WHEN loc.region_key = 1 THEN f.precipitation_sum END)) AS "Lượng Mưa Miền Bắc (mm)",
-                    ROUND(SUM(CASE WHEN loc.region_key = 2 THEN f.precipitation_sum END)) AS "Lượng Mưa Miền Trung (mm)",
-                    ROUND(SUM(CASE WHEN loc.region_key = 3 THEN f.precipitation_sum END)) AS "Lượng Mưa Miền Nam (mm)"
+                    ROUND(SUM(CASE WHEN loc.region_key = 1 THEN f.precipitation_sum END) / NULLIF(COUNT(DISTINCT CASE WHEN loc.region_key = 1 THEN f.location_key END), 0), 1) AS "Lượng Mưa Miền Bắc (mm)",
+                    ROUND(SUM(CASE WHEN loc.region_key = 2 THEN f.precipitation_sum END) / NULLIF(COUNT(DISTINCT CASE WHEN loc.region_key = 2 THEN f.location_key END), 0), 1) AS "Lượng Mưa Miền Trung (mm)",
+                    ROUND(SUM(CASE WHEN loc.region_key = 3 THEN f.precipitation_sum END) / NULLIF(COUNT(DISTINCT CASE WHEN loc.region_key = 3 THEN f.location_key END), 0), 1) AS "Lượng Mưa Miền Nam (mm)"
                 FROM gold.fact_weather_daily f
                 JOIN gold.dim_date d ON f.date_key = d.date_key
                 JOIN gold.dim_location loc ON f.location_key = loc.location_key
@@ -167,7 +167,7 @@ def deploy_dashboard_seasonal(base_url=None, user=None, password=None):
                     "Lượng Mưa Miền Nam (mm)"
                 ],
                 "graph.x_axis.title_text": "Các Tháng Trong Năm",
-                "graph.y_axis.title_text": "Lượng Mưa (mm)"
+                "graph.y_axis.title_text": "Lượng Mưa / Trạm (mm)"
             },
             "col": 0, "row": 8, "size_x": 12, "size_y": 8,
             "has_year_filter": True
@@ -219,14 +219,14 @@ def deploy_dashboard_seasonal(base_url=None, user=None, password=None):
         # ======================================================================
         {
             "name": "D3-5. Tần suất thiên tai cực đoan",
-            "desc": "Đếm số ngày có gió giật mạnh (≥15 m/s) và số ngày mưa lớn (≥50 mm) qua 12 tháng. Cảnh báo cao điểm thiên tai bão lũ (Tháng 9-11).",
+            "desc": "Đếm số ngày riêng biệt trong tháng có ít nhất 1 trạm ghi nhận gió mạnh (≥30 km/h ≈ 8.3 m/s) hoặc mưa lớn (≥50 mm). Cảnh báo cao điểm thiên tai bão lũ (Tháng 8-11).",
             "display": "bar",
             "sql": f"""
                 {YEAR_CTE}
                 SELECT 
                     'Tháng ' || LPAD(CAST(d.month AS VARCHAR), 2, '0') AS "Tháng",
-                    COUNT_IF(f.wind_speed_10m_max >= 15.0) AS "Số Ngày Gió Giật ≥15m/s",
-                    COUNT_IF(f.precipitation_sum >= 50.0) AS "Số Ngày Mưa To ≥50mm"
+                    COUNT(DISTINCT CASE WHEN f.wind_speed_10m_max >= 30.0 THEN f.date_key END) AS "Số Ngày Gió Mạnh ≥30km/h",
+                    COUNT(DISTINCT CASE WHEN f.precipitation_sum >= 50.0 THEN f.date_key END) AS "Số Ngày Mưa To ≥50mm"
                 FROM gold.fact_weather_daily f
                 JOIN gold.dim_date d ON f.date_key = d.date_key
                 CROSS JOIN target
@@ -236,9 +236,9 @@ def deploy_dashboard_seasonal(base_url=None, user=None, password=None):
             """,
             "viz": {
                 "graph.dimensions": ["Tháng"],
-                "graph.metrics": ["Số Ngày Gió Giật ≥15m/s", "Số Ngày Mưa To ≥50mm"],
+                "graph.metrics": ["Số Ngày Gió Mạnh ≥30km/h", "Số Ngày Mưa To ≥50mm"],
                 "graph.x_axis.title_text": "Các Tháng Trong Năm",
-                "graph.y_axis.title_text": "Số Ngày Ghi Nhận"
+                "graph.y_axis.title_text": "Số Ngày Ghi Nhận (ngày/tháng)"
             },
             "col": 0, "row": 16, "size_x": 10, "size_y": 8,
             "has_year_filter": True
