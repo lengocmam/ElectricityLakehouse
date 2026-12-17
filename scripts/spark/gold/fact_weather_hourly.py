@@ -1,5 +1,4 @@
 from pyspark.sql import DataFrame
-from pyspark.sql.window import Window
 
 from gold.gold_utils import build_date_key, build_time_key
 from pyspark.sql.functions import (
@@ -24,7 +23,6 @@ def transform_fact_weather_hourly(
         .withColumn("time_key", build_time_key(col("observation_timestamp")))
     )
 
-    # Deterministic surrogate key: parallel O(1), eliminates single-partition shuffle bottleneck
     surrogate_key = abs(hash(col("date_key"), col("time_key"), col("location_key"))).cast("int")
 
     result = (

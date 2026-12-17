@@ -12,7 +12,7 @@ Trino, Airflow va Metabase.
 | Iceberg | `1.11.0` |
 | Nessie | `ghcr.io/projectnessie/nessie:0.108.4` |
 | Trino | `trinodb/trino:483` |
-| Airflow | `apache/airflow:3.3.1-python3.12` |
+| Airflow | `apache/airflow:2.10.2-python3.10` (base), `lakehouse-airflow:2.10.2-python3.10` (custom) |
 | Metabase | `metabase/metabase:v0.63.17` |
 | Postgres | `postgres:16-alpine` |
 
@@ -33,6 +33,26 @@ docker compose up -d --build --remove-orphans
 Lan dau build Airflow se cai Java, PySpark va Airflow providers nen co the mat
 vai phut. Metabase khong can build rieng vi dung image official.
 
+Airflow dung Python 3.10 va LocalExecutor. Compose truyen `AIRFLOW_IMAGE`
+vao Dockerfile; build truc tiep cung mac dinh Airflow 2.10.2. Image custom
+duoc gan tag `lakehouse-airflow:2.10.2-python3.10`. Khi doi base image,
+can cap nhat tag custom va constraints tuong ung.
+
+`infra/docker/airflow/constraints-2.10.2-python3.10.txt` duoc chot tu
+`pip freeze` cua image local Airflow 2.10.2 da qua `pip check`.
+File nay giu ca dependency gian tiep khi cai them requirements; khong phai
+constraints mac dinh cua Apache. Spark provider 5.3.4 va Trino provider 6.3.5
+duoc pin de rebuild khong tu chon provider moi.
+
+Service `airflow-apiserver` giu ten cu, nhung chay lenh `webserver` cua
+Airflow 2. UI o http://localhost:8084. Kiem tra sau khi start:
+
+```powershell
+docker compose exec airflow-scheduler airflow version
+docker compose exec airflow-scheduler python -m pip check
+docker compose exec airflow-scheduler airflow dags list-import-errors
+```
+
 ## UI va endpoint
 
 | Service | URL | Login |
@@ -43,7 +63,7 @@ vai phut. Metabase khong can build rieng vi dung image official.
 | Spark Master UI | http://localhost:8081 | n/a |
 | Spark Worker UI | http://localhost:8083 | n/a |
 | Trino | http://localhost:8082 | user `trino` |
-| Airflow | http://localhost:8080 | `airflow` / `airflow` |
+| Airflow | http://localhost:8084 | `airflow` / `airflow` |
 | Metabase | http://localhost:3000 | setup lan dau tren UI |
 | Postgres | `localhost:5433` | per-service users |
 
@@ -76,10 +96,10 @@ Neu UI co muc connection string, co the dung:
 jdbc:trino://trino:8080/iceberg
 ```
 
-## Smoke test bang Spark SQL
+## Smoke test bang Trino
 
 ```powershell
-docker compose run --rm spark-sql -e "CREATE NAMESPACE IF NOT EXISTS nessie.demo; CREATE TABLE IF NOT EXISTS nessie.demo.events (id BIGINT, name STRING) USING iceberg; INSERT INTO nessie.demo.events VALUES (1, 'hello-lakehouse'); SELECT * FROM nessie.demo.events;"
+docker compose exec trino trino --catalog iceberg --execute "CREATE SCHEMA IF NOT EXISTS iceberg.demo; CREATE TABLE IF NOT EXISTS iceberg.demo.events (id BIGINT, name VARCHAR); INSERT INTO iceberg.demo.events VALUES (1, 'hello-lakehouse'); SELECT * FROM iceberg.demo.events;"
 ```
 
 Kiem tra bang Trino:
@@ -90,9 +110,9 @@ docker compose exec trino trino --catalog iceberg --schema demo --execute "SELEC
 
 ## Airflow DAG
 
-DAG mau `lakehouse_smoke_dag` submit PySpark job
-`/opt/lakehouse/scripts/spark/iceberg_smoke.py` len Spark standalone cluster va
-ghi vao `nessie.demo.airflow_events`.
+`electricity_lakehouse_pipeline` chay cac buoc Bronze, Silver va Gold bang
+`SparkSubmitOperator`. `lakehouse_maintenance_and_backup` chay backup control
+database va bao tri Iceberg. Ca hai DAG dung API Airflow 2.
 
 ## Project layout
 
@@ -204,9 +224,11 @@ local khong co offset (`TIMESTAMP_NTZ`); chua duoc chuyen thanh UTC instant.
 NSMO Power lay API
 `GetTongHopCongSuatBcsxTheoLoaiHinh?ngay=YYYY-MM-DD`. Bronze append raw,
 Silver clean/reject partition theo ngay bao cao, Gold partition theo ngay
-su kien. Watermark NSMO Power ghi ngay bao cao lon nhat da ghi vao Bronze ngay sau
-khi Bronze commit; ngay thieu o giua xu ly bang backfill thu cong. Ngay pilot
-mac dinh `2023-01-01`; thay doi bang bien moi truong
+su kien. NSMO Power dung 8 request dong thoi va ghi Bronze moi 128 ngay yeu cau.
+Ngay thanh cong van duoc ghi neu ngay khac loi; watermark ghi ngay bao cao lon
+nhat da ghi vao Bronze sau khi Bronze commit. Ngay thieu can backfill thu cong.
+Ngay bat dau
+mac dinh `2023-05-28`; thay doi bang bien moi truong
 `NSMO_MIX_START_DATE` truoc lan chay dau neu can lich su som hon. `backfill`
 can `start_date` va `end_date` theo **ngay bao cao**. Backfill ngay cu giu nguyen
 watermark; ngay moi xa hon se nang watermark sau khi Bronze ghi. DAG dung

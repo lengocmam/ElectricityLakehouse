@@ -1,7 +1,6 @@
 import argparse
 from datetime import date, datetime, timedelta
 from functools import reduce
-from zoneinfo import ZoneInfo
 from pyspark.sql import DataFrame
 
 from utils.spark import create_spark_session
@@ -60,7 +59,28 @@ EXACT_HOUR_SOURCE_COLUMNS = {
 }
 
 
-def write_dimension_table(spark, dim_name: str, generator_func) -> None:
+def _record_gold_metrics(
+    dataset_name: str,
+    count: int,
+    start_date,
+    end_date,
+    label: str = "Gold",
+) -> None:
+    """Safely record Gold audit metrics without failing the table write."""
+    try:
+        record_task_metrics(
+            dataset_name=dataset_name,
+            records_read=count,
+            records_written=count,
+            records_rejected=0,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except Exception as exc:
+        logger.debug(f"{label} audit metric recording skipped: {exc}")
+
+
+def _write_dimension_table(spark, dim_name: str, generator_func) -> None:
     """Merge current dimension members without removing historical keys."""
     table_name = f"nessie.gold.{dim_name}"
     logger.info(f"Generating dimension {dim_name} -> {table_name}...")
@@ -74,18 +94,8 @@ def write_dimension_table(spark, dim_name: str, generator_func) -> None:
     _merge_gold_rows(spark, table_name, dim_df, (f"{dim_name[4:]}_key",))
 
     logger.info(f"  -> Wrote {dim_count} records to {table_name}")
-    try:
-        today = datetime.now().date()
-        record_task_metrics(
-            dataset_name=dim_name,
-            records_read=dim_count,
-            records_written=dim_count,
-            records_rejected=0,
-            start_date=today,
-            end_date=today,
-        )
-    except Exception as exc:
-        logger.debug(f"Dim audit metric recording skipped: {exc}")
+    today = datetime.now().date()
+    _record_gold_metrics(dim_name, dim_count, today, today, label="Dim")
 
 
 def validate_fact_invariants(fact_name: str, fact_df: DataFrame) -> None:
@@ -146,7 +156,6 @@ def _merge_gold_rows(spark, table_name: str, rows: DataFrame,
     """Create a Gold table on first publication; otherwise upsert by its grain."""
     if not spark.catalog.tableExists(table_name):
         if partition_col:
-            # Keep one partition writer open at a time when rebuilding years of data.
             rows = rows.repartition(partition_col).sortWithinPartitions(partition_col)
         writer = (rows.writeTo(table_name)
                   .tableProperty("write.format.default", "parquet")
@@ -182,7 +191,7 @@ def _merge_gold_rows(spark, table_name: str, rows: DataFrame,
         merge_source.unpersist()
 
 
-def write_fact_table(
+def _write_fact_table(
     spark,
     fact_name: str,
     source_table: str,
@@ -210,18 +219,8 @@ def write_fact_table(
             advance_gold_snapshot_checkpoint(
                 fact_name, source_table, changes.checkpoint_id, changes.snapshot_id,
             )
-        try:
-            target_dt = run_date or datetime.now().date().isoformat()
-            record_task_metrics(
-                dataset_name=fact_name,
-                records_read=0,
-                records_written=0,
-                records_rejected=0,
-                start_date=target_dt,
-                end_date=target_dt,
-            )
-        except Exception as exc:
-            logger.debug(f"Fact audit metric recording skipped: {exc}")
+        target_dt = run_date or datetime.now().date().isoformat()
+        _record_gold_metrics(fact_name, 0, target_dt, target_dt, label="Fact")
         return
 
     changed_report_dates = {date.fromisoformat(d) for d in changes.report_dates}
@@ -239,15 +238,11 @@ def write_fact_table(
         target_dates.update(d + timedelta(days=1) for d in tuple(target_dates))
     sample_timestamp = EXACT_HOUR_SOURCE_COLUMNS.get(fact_name)
     if sample_timestamp:
-        # A corrected HH:00 also changes the following hour's lag metrics.
-        # NSMO's D+1 00:00 belongs to report D; recompute D+1 01:00 too.
         successors = changed_source.where(
             (minute(sample_timestamp) == 0) &
             (second(sample_timestamp) == 0)
         ).select(to_date(col(sample_timestamp) + expr("INTERVAL 1 HOUR")).alias("next_date"))
         target_dates.update(row.next_date for row in successors.distinct().collect())
-        # Complete event days plus their 23:00 predecessor. Report D covers
-        # D 00:30 through D+1 00:00, so event day T needs reports T-1 and T.
         read_report_dates.update(
             d + timedelta(days=offset) for d in target_dates for offset in (-1, 0)
         )
@@ -286,17 +281,7 @@ def write_fact_table(
         _merge_gold_rows(spark, table_name, fact_df, FACT_GRAINS[fact_name], "date_key")
 
         logger.info(f"  -> Wrote {written_count} records for {len(changed_partitions)} partition(s) to {table_name}")
-        try:
-            record_task_metrics(
-                dataset_name=fact_name,
-                records_read=written_count,
-                records_written=written_count,
-                records_rejected=0,
-                start_date=min_date,
-                end_date=max_date,
-            )
-        except Exception as exc:
-            logger.debug(f"Fact audit metric recording skipped: {exc}")
+        _record_gold_metrics(fact_name, written_count, min_date, max_date, label="Fact")
 
         if changes.advance_checkpoint:
             advance_gold_snapshot_checkpoint(
@@ -307,7 +292,7 @@ def write_fact_table(
         fact_df.unpersist()
 
 
-def optimize_gold_tables(spark, target_tables: list[str]) -> None:
+def _optimize_gold_tables(spark, target_tables: list[str]) -> None:
     """Run Iceberg compaction (rewrite_data_files) and snapshot maintenance."""
     for tbl in target_tables:
         full_name = f"nessie.gold.{tbl}"
@@ -343,21 +328,21 @@ def main():
 
         if args.optimize:
             opt_targets = list(FACTS.keys()) if args.dataset in {"all", "facts"} else [args.dataset]
-            optimize_gold_tables(spark, opt_targets)
+            _optimize_gold_tables(spark, opt_targets)
             return
 
         if args.dataset in {"all", "dims"}:
             for name, gen in DIMENSIONS.items():
-                write_dimension_table(spark, name, gen)
+                _write_dimension_table(spark, name, gen)
         elif args.dataset in DIMENSIONS:
-            write_dimension_table(spark, args.dataset, DIMENSIONS[args.dataset])
+            _write_dimension_table(spark, args.dataset, DIMENSIONS[args.dataset])
 
         if args.dataset in {"all", "facts"}:
             for name, (src, pipe) in FACTS.items():
-                write_fact_table(spark, name, src, pipe, run_date=run_date, start_date=start_date, end_date=end_date, run_mode=args.run_mode)
+                _write_fact_table(spark, name, src, pipe, run_date=run_date, start_date=start_date, end_date=end_date, run_mode=args.run_mode)
         elif args.dataset in FACTS:
             src, pipe = FACTS[args.dataset]
-            write_fact_table(spark, args.dataset, src, pipe, run_date=run_date, start_date=start_date, end_date=end_date, run_mode=args.run_mode)
+            _write_fact_table(spark, args.dataset, src, pipe, run_date=run_date, start_date=start_date, end_date=end_date, run_mode=args.run_mode)
 
     finally:
         spark.stop()

@@ -1,12 +1,4 @@
-"""Comprehensive Test Suite for Lakehouse Reliability, Safety & Disaster Recovery.
-
-Tests:
-1. Quality Circuit Breaker (Trips if reject rate > 10%).
-2. Volume Skew / Drop Detection (Alerts if volume drops > 30% vs historical).
-3. Iceberg Maintenance & Compaction logic.
-4. Emergency Rollback CLI syntax & options.
-5. Control DB Backup Dump Generation & Gzip integrity.
-"""
+"""Comprehensive Test Suite for Lakehouse Reliability, Safety & Disaster Recovery."""
 import gzip
 import os
 import sys
@@ -14,11 +6,9 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import patch
 
-# Ensure UTF-8 output on Windows
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-# Point PySpark to active Python executable
 os.environ["PYSPARK_PYTHON"] = sys.executable
 os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
@@ -38,17 +28,14 @@ from maintenance.backup_control_db import create_backup_dump
 def test_circuit_breaker():
     print("\n[TEST 1/7] Testing Quality Circuit Breaker...")
 
-    # Case A: 5% error -> Normal pass
     r1 = enforce_quality_circuit_breaker("silver_load", valid_count=950, reject_count=50, max_reject_ratio=0.10)
     assert abs(r1 - 0.05) < 1e-4
     print("  ✓ Normal batch (5% reject): Passed cleanly.")
 
-    # Case B: 10% error -> Boundary pass
     r2 = enforce_quality_circuit_breaker("silver_power_daily", valid_count=900, reject_count=100, max_reject_ratio=0.10)
     assert abs(r2 - 0.10) < 1e-4
     print("  ✓ Boundary batch (10% reject): Passed cleanly.")
 
-    # Case C: 12% error -> TRIPPED
     tripped = False
     try:
         enforce_quality_circuit_breaker("silver_hydro", valid_count=880, reject_count=120, max_reject_ratio=0.10)
@@ -154,8 +141,8 @@ def test_gold_snapshot_partition_selection():
             raise AssertionError(name)
 
     source = "nessie.silver.load"
-    with patch.object(gold_control.F, "col", return_value=FakeColumn()):
-        with patch.object(gold_control, "get_gold_snapshot_checkpoint", return_value=10):
+    with patch.object(gold_control, "col", return_value=FakeColumn()):
+        with patch.object(gold_control, "_get_gold_snapshot_checkpoint", return_value=10):
             changes = gold_control.get_changed_partitions(
                 FakeSpark(), "fact_load_hourly", source,
             )
@@ -177,13 +164,13 @@ def test_gold_snapshot_partition_selection():
             except RuntimeError as exc:
                 assert "Gold checkpoint was not advanced" in str(exc)
 
-        with patch.object(gold_control, "get_gold_snapshot_checkpoint", return_value=None):
+        with patch.object(gold_control, "_get_gold_snapshot_checkpoint", return_value=None):
             initial = gold_control.get_changed_partitions(
                 FakeSpark(), "fact_load_hourly", source,
             )
             assert len(initial.report_dates) == 4
 
-        with patch.object(gold_control, "get_gold_snapshot_checkpoint", return_value=12):
+        with patch.object(gold_control, "_get_gold_snapshot_checkpoint", return_value=12):
             unchanged = gold_control.get_changed_partitions(
                 FakeSpark(), "fact_load_hourly", source,
             )
@@ -306,12 +293,12 @@ def test_mix_bronze_watermark():
             return SimpleNamespace(text="{}", url=f"https://example.test/{report_day}")
 
         metrics = {"run_id": "watermark-test", "records_read": 0, "records_written": 0}
-        with patch.object(mix, "create_generation_mix_session", return_value=FakeSession()), \
-             patch.object(mix, "fetch_report", side_effect=fetch), \
-             patch.object(mix, "parse_report_payload", return_value=([(next(iter(mix.EXPECTED_SOURCES)), "", 1.0)], None)), \
-             patch("bronze.control.get_watermark", return_value=checkpoint), \
-             patch("utils.spark.create_spark_session", return_value=SimpleNamespace(stop=lambda: None)), \
-             patch("bronze.bronze_utils.write_raw_bronze") as write:
+        with patch.object(mix, "_create_generation_mix_session", return_value=FakeSession()),\
+             patch.object(mix, "_fetch_report", side_effect=fetch),\
+             patch.object(mix, "validate_report_payload", return_value=([next(iter(mix.EXPECTED_SOURCES))], None)),\
+             patch.object(mix, "get_watermark", return_value=checkpoint),\
+             patch.object(mix, "create_spark_session", return_value=SimpleNamespace(stop=lambda: None)),\
+             patch.object(mix, "write_raw_bronze") as write:
             mix._run_ingestion(metrics, mode, first, last)
         assert metrics["records_written"] == len(requested)
         assert write.call_args.kwargs["update_watermark_after_write"] is True

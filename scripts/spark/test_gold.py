@@ -1,21 +1,14 @@
-"""Comprehensive Test Suite for Gold Layer (Dimensions, Facts & Data Integrity).
-
-Run via PowerShell:
-    python scripts/spark/test_gold.py
-"""
+"""Comprehensive Test Suite for Gold Layer (Dimensions, Facts & Data Integrity)."""
 import os
 import sys
 from datetime import date, datetime
 from types import SimpleNamespace
 
-# Ensure UTF-8 output on Windows
 sys.stdout.reconfigure(encoding="utf-8")
 
-# Point PySpark to active Python executable
 os.environ["PYSPARK_PYTHON"] = sys.executable
 os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
-# Add project root to sys.path
 CURRENT_DIR = os.path.dirname(os.path.abspath(__file__))
 if CURRENT_DIR not in sys.path:
     sys.path.insert(0, CURRENT_DIR)
@@ -24,7 +17,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql.types import (
     DateType, DoubleType, IntegerType, StringType, StructField, StructType, TimestampType
 )
-import pyspark.sql.functions as F
+from pyspark.sql.functions import col, lit, round, sum, to_date
 
 from gold.dim_date import generate_dim_date
 from gold.dim_time import generate_dim_time
@@ -59,9 +52,6 @@ def main():
     passed_tests = 0
     total_tests = 7
 
-    # =========================================================================
-    # TEST 1: DIMENSIONS GENERATION & PRIMARY KEY INTEGRITY
-    # =========================================================================
     print("\n[TEST 1/6] Generating and Verifying 7 Dimension Tables...")
     dim_date_df = generate_dim_date(spark)
     dim_time_df = generate_dim_time(spark)
@@ -76,7 +66,7 @@ def main():
         createDataFrame=spark.createDataFrame,
     )
     refreshed_locations = generate_dim_location(location_catalog)
-    assert refreshed_locations.where(F.col("province") == "Ha Noi").first().location_key == 9
+    assert refreshed_locations.where(col("province") == "Ha Noi").first().location_key == 9
     assert refreshed_locations.select("location_key").distinct().count() == 34
     dim_energy_df = generate_dim_energy_source(spark)
     assert dim_energy_df.columns == DIMENSION_COLUMNS
@@ -92,7 +82,7 @@ def main():
     prior_plants = spark.createDataFrame(
         [(1, "Plant A", "Other"), (2, "Plant B", "Other")],
         ["plant_key", "plant_name", "river_basin"],
-    ).withColumn("plant_key", F.col("plant_key").cast("int"))
+    ).withColumn("plant_key", col("plant_key").cast("int"))
     changed_plants = spark.createDataFrame(
         [("Plant B",), ("Plant C",)], ["plant_name"]
     )
@@ -119,7 +109,7 @@ def main():
     for name, df, pk, expected_cnt in dims:
         cnt = df.count()
         unique_cnt = df.select(pk).distinct().count()
-        null_cnt = df.filter(F.col(pk).isNull()).count()
+        null_cnt = df.filter(col(pk).isNull()).count()
         assert cnt == expected_cnt, f"{name} count mismatch ({cnt} != {expected_cnt})"
         assert cnt == unique_cnt, f"Duplicate PK in {name}"
         assert null_cnt == 0, f"NULL PK in {name}"
@@ -127,9 +117,6 @@ def main():
 
     passed_tests += 1
 
-    # =========================================================================
-    # TEST 2: FACT_LOAD_HOURLY
-    # =========================================================================
     print("\n[TEST 2/6] Verifying fact_load_hourly (NSMO Power Load)...")
     load_raw = [
         ("north", datetime(2024, 1, 1, 0, 0, 0), 12000.0),
@@ -144,7 +131,7 @@ def main():
         StructField("load_mw", DoubleType()),
     ])
     silver_load_df = spark.createDataFrame(load_raw, load_schema).withColumn(
-        "data_date", F.to_date("observation_timestamp")
+        "data_date", to_date("observation_timestamp")
     )
     fact_load_df = transform_fact_load_hourly(silver_load_df, dim_region_df)
 
@@ -154,8 +141,8 @@ def main():
     dup_load_grain = fact_load_df.groupBy("date_key", "time_key", "region_key").count().filter("count > 1").count()
     assert dup_load_grain == 0, "Duplicate grain in fact_load_hourly"
     inv_load = fact_load_df.filter(
-        (F.col("daily_min_load_mw") > F.col("daily_avg_load_mw")) |
-        (F.col("daily_avg_load_mw") > F.col("daily_peak_load_mw"))
+        (col("daily_min_load_mw") > col("daily_avg_load_mw")) |
+        (col("daily_avg_load_mw") > col("daily_peak_load_mw"))
     ).count()
     assert inv_load == 0, "daily_min <= daily_avg <= daily_peak invariant violated"
     print("  ✓ Row conservation: 100% (5/5 rows)")
@@ -164,9 +151,6 @@ def main():
     print("  ✓ Window lag metrics: previous_hour_load_mw, load_change_mw, load_rank_in_day verified")
     passed_tests += 1
 
-    # =========================================================================
-    # TEST 3: FACT_WEATHER_HOURLY & FACT_WEATHER_DAILY
-    # =========================================================================
     print("\n[TEST 3/6] Verifying fact_weather_hourly & fact_weather_daily...")
     wh_raw = [
         ("Ha Noi", 21.0285, 105.8542, datetime(2024, 1, 1, 0, 0, 0), 18.5, 18.2, 75.0, 0.0, 60.0, 0.0, 5.2, 1),
@@ -188,7 +172,7 @@ def main():
         StructField("weather_code", IntegerType()),
     ])
     silver_wh_df = spark.createDataFrame(wh_raw, wh_schema).withColumn(
-        "data_date", F.to_date("observation_timestamp")
+        "data_date", to_date("observation_timestamp")
     )
     fact_wh_df = transform_fact_weather_hourly(silver_wh_df, dim_location_df)
     assert fact_wh_df.count() == silver_wh_df.count(), "Row conservation failed in fact_weather_hourly"
@@ -223,9 +207,6 @@ def main():
     print("  ✓ Daily Weather: 100% row conservation, 0 orphan location keys")
     passed_tests += 1
 
-    # =========================================================================
-    # TEST 4: FACT_HYDRO_STATUS
-    # =========================================================================
     print("\n[TEST 4/6] Verifying fact_hydro_status (Reservoirs & Outflows)...")
     hydro_raw = [
         ("Hòa Bình", date(2024, 1, 1), "23:00", 115.2, 117.0, 80.0, 500.0, 450.0, 0.0, 450.0, 0, 0),
@@ -256,9 +237,6 @@ def main():
     print("  ✓ Gate counts & discharge metrics preserved accurately")
     passed_tests += 1
 
-    # =========================================================================
-    # TEST 5: FACT_GENERATION_DAILY & FACT_GENERATION_POWER_DAILY
-    # =========================================================================
     print("\n[TEST 5/6] Verifying Generation & Power Facts (Share % & Lags)...")
     gen_raw = [
         (date(2024, 1, 1), "Thủy điện", 250.5),
@@ -275,7 +253,7 @@ def main():
     silver_gen_df = spark.createDataFrame(gen_raw, gen_schema)
     fact_gen_df = transform_fact_generation_daily(silver_gen_df)
     assert fact_gen_df.count() == silver_gen_df.count(), "Row conservation failed in fact_generation_daily"
-    daily_shares = fact_gen_df.groupBy("date_key").agg(F.round(F.sum("generation_share_pct"), 1).alias("tot")).collect()
+    daily_shares = fact_gen_df.groupBy("date_key").agg(round(sum("generation_share_pct"), 1).alias("tot")).collect()
     for row in daily_shares:
         assert abs(row.tot - 100.0) <= 0.2, f"Total generation share for {row.date_key} is not 100%"
 
@@ -294,7 +272,7 @@ def main():
     silver_power_df = spark.createDataFrame(power_raw, power_schema)
     fact_power_df = transform_fact_generation_power_daily(silver_power_df)
     assert fact_power_df.count() == silver_power_df.count(), "Row conservation failed in fact_generation_power_daily"
-    period_shares = fact_power_df.groupBy("date_key", "period_key").agg(F.round(F.sum("generation_power_share_pct"), 1).alias("tot")).collect()
+    period_shares = fact_power_df.groupBy("date_key", "period_key").agg(round(sum("generation_power_share_pct"), 1).alias("tot")).collect()
     for row in period_shares:
         assert abs(row.tot - 100.0) <= 0.2, f"Total generation power share for period {row.period_key} is not 100%"
 
@@ -302,9 +280,6 @@ def main():
     print("  ✓ Daily Power: 100% row conservation, sum(generation_power_share_pct) = 100.0%")
     passed_tests += 1
 
-    # =========================================================================
-    # TEST 6: PARTITION CHANGE DETECTION & INCREMENTAL LOGIC
-    # =========================================================================
     print("\n[TEST 6/7] Verifying Partition Change Detection Logic...")
     sample_df = spark.createDataFrame(
         [(date(2024, 1, 1),), (date(2024, 1, 2),)],
@@ -316,18 +291,13 @@ def main():
     print("  ✓ 2-day lookback calculation preserves LAG(1) metrics on day boundaries")
     passed_tests += 1
 
-    # =========================================================================
-    # TEST 7: PRE-WRITE QUALITY GATES & INVARIANT PROTECTION
-    # =========================================================================
     print("\n[TEST 7/7] Verifying Pre-write Quality Gate & Semantic Invariants...")
-    # 1. Valid transformed data passes invariant validations
     validate_fact_invariants("fact_load_hourly", fact_load_df)
     validate_fact_invariants("fact_generation_daily", fact_gen_df)
     validate_fact_invariants("fact_generation_power_daily", fact_power_df)
 
-    # 2. Gold validates a measure it calculates from clean Silver values.
     bad_load_df = fact_load_df.withColumn(
-        "daily_avg_load_mw", F.col("daily_peak_load_mw") + F.lit(1.0)
+        "daily_avg_load_mw", col("daily_peak_load_mw") + lit(1.0)
     )
     caught_invalid_average = False
     try:
@@ -336,8 +306,7 @@ def main():
         caught_invalid_average = True
     assert caught_invalid_average, "Gold invariant failed to block invalid daily average!"
 
-    # 3. Row conservation audit executes correctly
-    silver_load_with_date = silver_load_df.withColumn("data_date", F.to_date("observation_timestamp"))
+    silver_load_with_date = silver_load_df.withColumn("data_date", to_date("observation_timestamp"))
     audit_row_conservation("fact_load_hourly", silver_load_with_date, fact_load_df, ["2024-01-01"])
 
     print("  ✓ Gold-derived invariants verified for Load, Generation and Power")

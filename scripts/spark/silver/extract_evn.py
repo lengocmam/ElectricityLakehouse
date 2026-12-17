@@ -1,13 +1,10 @@
-from pyspark.sql import DataFrame, functions as F
+from pyspark.sql import DataFrame
 from pyspark.sql.functions import (
-    array, element_at, explode, filter, lit, lower, nullif, regexp_extract,
+    array, element_at, explode, filter, lit, lower, regexp_extract,
     regexp_extract_all, regexp_replace, size, struct, to_date, transform, trim, when,
 )
 
-
-def _html_text(column):
-    """Execute html text logic."""
-    return trim(regexp_replace(regexp_replace(regexp_replace(column, "(?is)<[^>]+>", " "), "(?i)&nbsp;|&#160;", " "), "\\s+", " "))
+from silver.silver_utils import extract_html_table_cells, html_text
 
 
 def _decimal(column):
@@ -25,8 +22,7 @@ def extract_evn_power(df: DataFrame) -> DataFrame:
         "(?is)C\u00d4NG\\s+SU\u1ea4T\\s+HUY\\s+\u0110\u1ed8NG.*?</table>",
         0,
     )
-    rows = regexp_extract_all(power_table, lit("(?is)<tr[^>]*>(.*?)</tr>"), 1)
-    cells = transform(rows, lambda row: transform(regexp_extract_all(row, lit("(?is)<t[dh][^>]*>(.*?)</t[dh]>"), 1), _html_text))
+    cells = extract_html_table_cells(power_table, cell_tag="t[dh]")
     rows_with_power_values = filter(cells, lambda row: size(row) >= lit(3))
     data_rows = filter(
         rows_with_power_values,
@@ -53,9 +49,8 @@ def extract_evn_power(df: DataFrame) -> DataFrame:
 
 def extract_evn_generation(df: DataFrame) -> DataFrame:
     """Return one daily generation record for each raw EVN energy source."""
-    lines = transform(regexp_extract_all("raw", lit("(?is)<p>\\s*-\\s*(.*?)</p>"), 1), _html_text)
+    lines = transform(regexp_extract_all("raw", lit("(?is)<p>\\s*-\\s*(.*?)</p>"), 1), html_text)
     return (df.select("bronze_key", "source_data_date", explode(lines).alias("generation_line"))
-        .withColumn("generation_line", regexp_replace("generation_line", "triệu", "triệu"))
         .withColumn("energy_source", trim(regexp_extract("generation_line", "^(.*?)(?:\\s+[-+]?[0-9])", 1)))
         .withColumn("generation_million_kwh", _decimal(regexp_extract("generation_line", "([-+]?[0-9]+(?:,[0-9]+)?)\\s*triệu\\s*kWh", 1)))
         .withColumn("data_date", to_date("source_data_date"))

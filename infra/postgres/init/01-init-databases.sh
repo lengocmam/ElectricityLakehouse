@@ -140,11 +140,19 @@ CREATE INDEX IF NOT EXISTS idx_data_lineage_target ON data_lineage(target_name, 
 CREATE INDEX IF NOT EXISTS idx_data_lineage_source ON data_lineage(source_name, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_data_lineage_dag_run ON data_lineage(dag_id, run_id);
 
+CREATE TABLE IF NOT EXISTS gold_silver_snapshot_checkpoint (
+    fact_name VARCHAR(128) PRIMARY KEY,
+    silver_table VARCHAR(255) NOT NULL,
+    last_processed_snapshot_id BIGINT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 ALTER TABLE pipeline_watermark OWNER TO lakehouse_control;
 ALTER TABLE pipeline_task_audit OWNER TO lakehouse_control;
 ALTER TABLE pipeline_dag_audit OWNER TO lakehouse_control;
 ALTER TABLE alert_event OWNER TO lakehouse_control;
 ALTER TABLE data_lineage OWNER TO lakehouse_control;
+ALTER TABLE gold_silver_snapshot_checkpoint OWNER TO lakehouse_control;
 
 GRANT SELECT, INSERT, UPDATE, DELETE
 ON TABLE pipeline_watermark
@@ -166,14 +174,15 @@ GRANT SELECT, INSERT, UPDATE, DELETE
 ON TABLE data_lineage
 TO lakehouse_control;
 
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON TABLE gold_silver_snapshot_checkpoint
+TO lakehouse_control;
+
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public
 TO lakehouse_control;
 
-
-
--- 5. Reconciliation view for incomplete or abnormal audits
-DROP VIEW IF EXISTS v_incomplete_task_audits;
-CREATE VIEW v_incomplete_task_audits AS
+-- Reconciliation view for incomplete or abnormal audits
+CREATE OR REPLACE VIEW v_incomplete_task_audits AS
 SELECT
     audit_id,
     dag_id,

@@ -23,15 +23,12 @@ def generate_dim_date(
         ).alias("full_date")
     )
 
-    # In Spark dayofweek: 1=Sunday, 2=Monday, ..., 7=Saturday
-    # Transform day_of_week to ISO standard: 1=Monday .. 7=Sunday
     iso_day_of_week = (
         when(dayofweek("full_date") == 1, 7)
         .otherwise(dayofweek("full_date") - 1)
         .cast("int")
     )
 
-    # Season mapping: 1 (Spring: 3-5), 2 (Summer: 6-8), 3 (Autumn: 9-11), 4 (Winter: 12, 1, 2)
     season = (
         when(month("full_date").isin(3, 4, 5), 1)
         .when(month("full_date").isin(6, 7, 8), 2)

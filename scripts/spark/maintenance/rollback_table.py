@@ -1,15 +1,4 @@
-"""Emergency Rollback & Time-Travel Utility for Apache Iceberg Lakehouse.
-
-Usage:
-1. List snapshots:
-   python scripts/spark/maintenance/rollback_table.py --table nessie.silver.load --list
-
-2. Rollback to snapshot ID:
-   python scripts/spark/maintenance/rollback_table.py --table nessie.silver.load --to-snapshot 123456789012345
-
-3. Rollback to timestamp:
-   python scripts/spark/maintenance/rollback_table.py --table nessie.silver.load --to-timestamp "2026-10-16 12:00:00"
-"""
+"""Emergency Rollback & Time-Travel Utility for Apache Iceberg Lakehouse."""
 import argparse
 import sys
 from datetime import datetime
@@ -21,14 +10,14 @@ from utils.logging import create_logger
 logger = create_logger(__name__)
 
 
-def list_snapshots(spark: SparkSession, table_name: str, limit: int = 15) -> None:
+def _list_snapshots(spark: SparkSession, table_name: str, limit: int = 15) -> None:
     """Display table snapshot history for analysis before rollback."""
     snapshot_table = f"{table_name}$snapshots"
     if not spark.catalog.tableExists(table_name):
-        logger.error(f"Table {table_name} does not exist.")
+        logger.error("Table %s does not exist", table_name)
         return
 
-    logger.info(f"\n{'='*80}\nSNAPSHOT HISTORY FOR: {table_name}\n{'='*80}")
+    logger.info("Listing the latest %d snapshots for %s", limit, table_name)
     try:
         df = spark.sql(
             f"""
@@ -46,30 +35,30 @@ def list_snapshots(spark: SparkSession, table_name: str, limit: int = 15) -> Non
         )
         df.show(limit, truncate=False)
     except Exception as exc:
-        logger.error(f"Failed to query snapshots for {table_name}: {exc}")
+        logger.error("Could not list snapshots for %s: %s", table_name, exc)
 
 
-def rollback_to_snapshot(spark: SparkSession, table_name: str, snapshot_id: int) -> None:
+def _rollback_to_snapshot(spark: SparkSession, table_name: str, snapshot_id: int) -> None:
     """Roll back table state to a specific snapshot ID."""
-    logger.info(f"Initiating emergency rollback on {table_name} to snapshot {snapshot_id}...")
+    logger.info("Rolling back %s to snapshot %d", table_name, snapshot_id)
     try:
         sql = f"CALL nessie.system.rollback_to_snapshot(table => '{table_name}', snapshot_id => {snapshot_id})"
         spark.sql(sql)
-        logger.info(f"  [✓] Rollback SUCCESSFUL! Table {table_name} is now restored to snapshot {snapshot_id}.")
+        logger.info("Rollback completed for %s at snapshot %d", table_name, snapshot_id)
     except Exception as exc:
-        logger.error(f"Rollback FAILED on {table_name}: {exc}")
+        logger.error("Could not roll back %s to snapshot %d: %s", table_name, snapshot_id, exc)
         raise
 
 
-def rollback_to_timestamp(spark: SparkSession, table_name: str, timestamp_str: str) -> None:
+def _rollback_to_timestamp(spark: SparkSession, table_name: str, timestamp_str: str) -> None:
     """Roll back table state to a specific point-in-time timestamp."""
-    logger.info(f"Initiating emergency rollback on {table_name} to timestamp {timestamp_str}...")
+    logger.info("Rolling back %s to %s", table_name, timestamp_str)
     try:
         sql = f"CALL nessie.system.rollback_to_timestamp(table => '{table_name}', timestamp => TIMESTAMP '{timestamp_str}')"
         spark.sql(sql)
-        logger.info(f"  [✓] Rollback SUCCESSFUL! Table {table_name} is now restored to {timestamp_str}.")
+        logger.info("Rollback completed for %s at %s", table_name, timestamp_str)
     except Exception as exc:
-        logger.error(f"Rollback FAILED on {table_name}: {exc}")
+        logger.error("Could not roll back %s to %s: %s", table_name, timestamp_str, exc)
         raise
 
 
@@ -90,15 +79,15 @@ def main():
 
     try:
         if args.list:
-            list_snapshots(spark, args.table)
+            _list_snapshots(spark, args.table)
 
         if args.to_snapshot:
-            rollback_to_snapshot(spark, args.table, args.to_snapshot)
-            list_snapshots(spark, args.table, limit=5)
+            _rollback_to_snapshot(spark, args.table, args.to_snapshot)
+            _list_snapshots(spark, args.table, limit=5)
 
         elif args.to_timestamp:
-            rollback_to_timestamp(spark, args.table, args.to_timestamp)
-            list_snapshots(spark, args.table, limit=5)
+            _rollback_to_timestamp(spark, args.table, args.to_timestamp)
+            _list_snapshots(spark, args.table, limit=5)
 
     finally:
         spark.stop()

@@ -1,14 +1,18 @@
 """Extract all 30-minute NSMO generation readings from Bronze reports."""
 
-import hashlib
 from datetime import date, datetime
+import hashlib
+import json
 
 from pyspark.sql import DataFrame
-from pyspark.sql.types import (DateType, DoubleType, StringType, StructField,
-                               StructType, TimestampNTZType)
-
-from bronze.nsmo_power import parse_report_payload
-
+from pyspark.sql.types import (
+    DateType,
+    DoubleType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampNTZType,
+)
 
 EXTRACT_SCHEMA = StructType([
     StructField("bronze_key", StringType(), False),
@@ -25,14 +29,28 @@ EXTRACT_SCHEMA = StructType([
 def _extract_record(record):
     report_date = date.fromisoformat(record.source_data_date)
     digest = hashlib.sha256(record.raw.encode("utf-8")).hexdigest()
-    rows, issue = parse_report_payload(record.raw)
-    if issue:
-        return [(record.bronze_key, report_date, None, None, None, None, digest, issue)]
-    return [
-        (record.bronze_key, report_date, source, stamp,
-         datetime.fromisoformat(stamp), power, digest, None)
-        for source, stamp, power in rows
-    ]
+    try:
+        payload = json.loads(record.raw)
+        data = payload["result"]["data"]
+        rows = [
+            (
+                record.bronze_key,
+                report_date,
+                item["tenDuLieu"],
+                stamp,
+                datetime.fromisoformat(stamp),
+                float(power),
+                digest,
+                None,
+            )
+            for item in data
+            for stamp, power in item["congSuat"].items()
+        ]
+        if not rows:
+            return [(record.bronze_key, report_date, None, None, None, None, digest, "EMPTY_DATA")]
+        return rows
+    except Exception as exc:
+        return [(record.bronze_key, report_date, None, None, None, None, digest, f"PARSE_ERROR:{exc}")]
 
 
 def extract_power_hourly(bronze_df: DataFrame) -> DataFrame:

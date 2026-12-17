@@ -4,10 +4,10 @@ from dataclasses import dataclass
 from datetime import date
 
 from pyspark.sql import SparkSession
+from pyspark.sql.functions import col
 
 from utils.control_db import get_connection
 from utils.logging import create_logger
-from pyspark.sql.functions import col
 
 logger = create_logger(__name__)
 
@@ -31,7 +31,7 @@ def _ensure_checkpoint_table(cur) -> None:
     """)
 
 
-def get_gold_snapshot_checkpoint(fact_name: str, silver_table: str) -> int | None:
+def _get_gold_snapshot_checkpoint(fact_name: str, silver_table: str) -> int | None:
     """Read the last Silver snapshot fully published by this Gold fact."""
     with get_connection() as conn:
         with conn.cursor() as cur:
@@ -94,16 +94,12 @@ def get_changed_partitions(
     end_date: str | None = None,
     run_mode: str = "incremental",
 ) -> SilverPartitionChanges:
-    """Find current report_date partitions changed since the Gold checkpoint.
-
-    Iceberg metadata is read instead of comparing Silver and Gold rows. Explicit
-    dates are backfills and never advance the incremental checkpoint.
-    """
+    """Find current report_date partitions changed since the Gold checkpoint."""
     if not spark.catalog.tableExists(silver_table):
         logger.warning("Silver source table %s does not exist", silver_table)
         return SilverPartitionChanges([], None, None, False)
 
-    checkpoint_id = get_gold_snapshot_checkpoint(fact_name, silver_table)
+    checkpoint_id = _get_gold_snapshot_checkpoint(fact_name, silver_table)
     history = (
         spark.table(f"{silver_table}.history")
         .where(col("is_current_ancestor"))
@@ -134,8 +130,6 @@ def get_changed_partitions(
             checkpoint_id, fact_name,
         )
 
-    # The partitions metadata table describes only active report partitions.
-    # A missing/expired checkpoint refreshes all of them safely.
     partition_rows = (
         spark.table(f"{silver_table}.partitions")
         .select(
@@ -149,9 +143,6 @@ def get_changed_partitions(
         for row in partition_rows if row.report_date is not None
     }
     if pending_ids:
-        # A removed report has no row in the current partitions metadata.
-        # Detect it before advancing the checkpoint; publishing an empty Gold
-        # partition needs a separate, explicitly approved deletion policy.
         deleted_rows = (
             spark.table(f"{silver_table}.all_entries")
             .where((col("status") == 2) & col("snapshot_id").isin(list(pending_ids)))
@@ -174,8 +165,6 @@ def get_changed_partitions(
     for row in partition_rows:
         if row.report_date is None:
             continue
-        # Older Iceberg partitions can have a NULL last_updated_snapshot_id.
-        # They are not new and must not trigger a full historical refresh.
         if pending_ids is not None and (
             row.updated_snapshot_id is None
             or int(row.updated_snapshot_id) not in pending_ids

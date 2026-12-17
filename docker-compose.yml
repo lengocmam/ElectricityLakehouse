@@ -18,6 +18,9 @@ x-airflow-common: &airflow-common
     AIRFLOW__CORE__LOAD_EXAMPLES: "false"
     AIRFLOW__SCHEDULER__STANDALONE_DAG_PROCESSOR: "true"
     AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    AIRFLOW__CORE__DEFAULT_TIMEZONE: Asia/Ho_Chi_Minh
+    AIRFLOW__WEBSERVER__DEFAULT_UI_TIMEZONE: Asia/Ho_Chi_Minh
+    TZ: Asia/Ho_Chi_Minh
     AIRFLOW_CONN_SPARK_DEFAULT: spark://spark%3A%2F%2Fspark-master:7077
     AIRFLOW_CONN_TRINO_DEFAULT: trino://trino@trino:8080/iceberg
     AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
@@ -29,6 +32,9 @@ x-airflow-common: &airflow-common
     WATERMARK_DB_NAME: lakehouse_control
     WATERMARK_DB_USER: ${LAKEHOUSE_CONTROL_DB_USER:-lakehouse_control}
     WATERMARK_DB_PASSWORD: ${LAKEHOUSE_CONTROL_DB_PASSWORD:-lakehouse_control}
+    TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+    TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+    ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
   volumes:
     - ./airflow/dags:/opt/airflow/dags
     - ./airflow/logs:/opt/airflow/logs
@@ -197,17 +203,6 @@ services:
       spark-master:
         condition: service_started
     restart: unless-stopped
-
-  spark-sql:
-    <<: *spark-common
-    profiles: ["tools"]
-    entrypoint: ["/opt/spark/bin/spark-sql"]
-    command: []
-    depends_on:
-      spark-worker:
-        condition: service_started
-    stdin_open: true
-    tty: true
 
   trino:
     image: ${TRINO_IMAGE:-trinodb/trino:483}

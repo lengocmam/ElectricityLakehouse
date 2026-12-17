@@ -22,7 +22,6 @@ def transform_fact_generation_daily(
 
     day_window = Window.partitionBy("date_key")
     source_window = Window.partitionBy("energy_source_key").orderBy("date_key")
-    # Deterministic surrogate key: parallel O(1), eliminates single-partition shuffle bottleneck
     surrogate_key = abs(hash(col("date_key"), col("energy_source_key"))).cast("int")
 
     day_total = sum("generation_mwh").over(day_window)

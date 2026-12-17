@@ -2,15 +2,23 @@
 
 from functools import reduce
 
-from pyspark.errors import AnalysisException
 from pyspark.sql import DataFrame, SparkSession
 
-from bronze.nsmo_power import EXPECTED_SOURCES
-from silver.silver_utils import normalize_text
+from gold.gold_utils import table_exists_safe
 from pyspark.sql.functions import (
     Column, coalesce, col, conv, create_map, element_at, lit, lower, min, 
     regexp_replace, sha2, struct, substring, to_json, trim, upper, when,
 )
+
+NSMO_EXPECTED_SOURCES = frozenset({
+    "Thủy điện", "Nhiệt điện than", "Tuabin khí (DO)", "Tuabin khí (GAS)",
+    "Nhiệt điện dầu DO", "Nhiệt điện dầu FO", "Sinh khối", "Gió",
+    "Mặt trời farm", "ĐMTMN (ĐC)", "Mua TQ", "Nhiệt điện khác",
+})
+
+
+def _normalize_text(column: Column) -> Column:
+    return trim(regexp_replace(column, r"\s+", " "))
 
 
 DIMENSION_COLUMNS = [
@@ -19,8 +27,6 @@ DIMENSION_COLUMNS = [
 ]
 UNKNOWN = "Chưa rõ"
 
-# These rules describe labels, not equivalence of measurements across providers.
-# Tuple: reporting group, reporting basis, role within the published breakdown.
 SOURCE_CLASSIFICATIONS = {
     "Thủy điện": ("Thủy điện", UNKNOWN, "Chi tiết"),
     "Nhiệt điện than": ("Nhiệt điện than", UNKNOWN, "Chi tiết"),
@@ -62,9 +68,9 @@ SOURCE_CLASSIFICATIONS = {
 }
 
 
-def source_identity(source_name: Column) -> Column:
+def _source_identity(source_name: Column) -> Column:
     """Ignore case and extra whitespace without collapsing published source labels."""
-    return lower(normalize_text(source_name))
+    return lower(_normalize_text(source_name))
 
 
 def source_key_from_name(
@@ -74,7 +80,7 @@ def source_key_from_name(
     provider = lit(data_provider) if isinstance(data_provider, str) else data_provider
     identity = to_json(struct(
         upper(trim(provider)).alias("data_provider"),
-        source_identity(source_name).alias("source_name"),
+        _source_identity(source_name).alias("source_name"),
     ))
     digest = sha2(identity, 256)
     return when(
@@ -86,7 +92,7 @@ def source_key_from_name(
 def _classification(source_name: Column) -> Column:
     """Normalize punctuation only for metadata lookup, keeping the source identity."""
     label = lower(regexp_replace(
-        regexp_replace(normalize_text(source_name), r"^\*\s*", ""), r":$", "",
+        regexp_replace(_normalize_text(source_name), r"^\*\s*", ""), r":$", "",
     ))
     pairs = []
     for name, (group, basis, row_type) in SOURCE_CLASSIFICATIONS.items():
@@ -108,13 +114,13 @@ def _classification(source_name: Column) -> Column:
     ).otherwise(element_at(create_map(*pairs), label))
 
 
-def build_energy_source_dimension(names: DataFrame) -> DataFrame:
+def _build_energy_source_dimension(names: DataFrame) -> DataFrame:
     """Build one member per provider and source label, including unclassified labels."""
     members = (
-        names.withColumn("source_name", normalize_text(col("source_name")))
+        names.withColumn("source_name", _normalize_text(col("source_name")))
         .withColumn("data_provider", upper(trim(col("data_provider"))))
         .where(col("source_name").isNotNull())
-        .withColumn("_identity", source_identity(col("source_name")))
+        .withColumn("_identity", _source_identity(col("source_name")))
         .groupBy("data_provider", "_identity")
         .agg(min("source_name").alias("source_name"))
     )
@@ -155,7 +161,7 @@ def require_energy_source_dimension(spark: SparkSession) -> None:
 def generate_dim_energy_source(spark: SparkSession) -> DataFrame:
     """Read observed labels from Silver and seed the known NSMO chart labels."""
     names = [spark.createDataFrame(
-        [("NSMO", name) for name in sorted(EXPECTED_SOURCES)],
+        [("NSMO", name) for name in sorted(NSMO_EXPECTED_SOURCES)],
         ["data_provider", "source_name"],
     )]
     for table, column, provider in (
@@ -163,21 +169,14 @@ def generate_dim_energy_source(spark: SparkSession) -> DataFrame:
         ("nessie.silver.power_daily", "generation_source", "EVN"),
         ("nessie.silver.power_hourly", "generation_source_name", "NSMO"),
     ):
-        try:
-            if spark.catalog.tableExists(table):
-                names.append(
-                    spark.read.option("vectorization-enabled", "false").table(table)
-                    .select(
-                        lit(provider).alias("data_provider"),
-                        col(column).alias("source_name"),
-                    ).distinct()
-                )
-        except AnalysisException as exc:
-            missing_catalog = (
-                "CATALOG_NOT_FOUND", "SCHEMA_NOT_FOUND", "REQUIRES_SINGLE_PART_NAMESPACE",
+        if table_exists_safe(spark, table):
+            names.append(
+                spark.read.option("vectorization-enabled", "false").table(table)
+                .select(
+                    lit(provider).alias("data_provider"),
+                    col(column).alias("source_name"),
+                ).distinct()
             )
-            if not any(code in str(exc) for code in missing_catalog):
-                raise
-    return build_energy_source_dimension(reduce(
+    return _build_energy_source_dimension(reduce(
         lambda left, right: left.unionByName(right), names,
     ))

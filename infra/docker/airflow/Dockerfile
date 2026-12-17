@@ -1,4 +1,4 @@
-ARG AIRFLOW_IMAGE=apache/airflow:3.3.1-python3.10
+ARG AIRFLOW_IMAGE=apache/airflow:2.10.2-python3.10
 FROM ${AIRFLOW_IMAGE}
 
 USER root
@@ -11,4 +11,7 @@ RUN apt-get update \
 
 USER airflow
 COPY infra/docker/airflow/requirements.txt /requirements.txt
-RUN pip install --no-cache-dir "apache-airflow==${AIRFLOW_VERSION}" -r /requirements.txt
+COPY infra/docker/airflow/constraints-2.10.2-python3.10.txt /lakehouse-constraints.txt
+RUN pip install --no-cache-dir "apache-airflow==${AIRFLOW_VERSION}" \
+    --constraint /lakehouse-constraints.txt -r /requirements.txt \
+    && pip check

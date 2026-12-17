@@ -3,8 +3,10 @@ from pyspark.sql.functions import (
     broadcast, coalesce, col, dense_rank, lit,
     lower, max, regexp_replace, trim, when,
 )
+from pyspark.sql.types import IntegerType, StringType, StructField, StructType
 from pyspark.sql.window import Window
-from pyspark.errors import AnalysisException
+
+from gold.gold_utils import table_exists_safe
 
 
 RIVER_BASIN_RULES = [
@@ -25,7 +27,6 @@ def generate_dim_plant(spark: SparkSession, hydro_df: DataFrame | None = None) -
         if spark.catalog.tableExists("nessie.silver.hydro"):
             hydro_df = spark.table("nessie.silver.hydro")
         else:
-            from pyspark.sql.types import IntegerType, StringType, StructField, StructType
             schema = StructType([
                 StructField("plant_key", IntegerType(), False),
                 StructField("plant_name", StringType(), False),
@@ -45,14 +46,7 @@ def generate_dim_plant(spark: SparkSession, hydro_df: DataFrame | None = None) -
         .dropDuplicates(["norm_name"])
     )
 
-    try:
-        has_existing = spark.catalog.tableExists("nessie.gold.dim_plant")
-    except AnalysisException as exc:
-        missing_catalog = ("CATALOG_NOT_FOUND", "SCHEMA_NOT_FOUND",
-                           "REQUIRES_SINGLE_PART_NAMESPACE")
-        if not any(code in str(exc) for code in missing_catalog):
-            raise
-        has_existing = False
+    has_existing = table_exists_safe(spark, "nessie.gold.dim_plant")
     if has_existing:
         existing = spark.table("nessie.gold.dim_plant")
         max_key = existing.agg(max("plant_key")).first()[0] or 0
@@ -64,7 +58,6 @@ def generate_dim_plant(spark: SparkSession, hydro_df: DataFrame | None = None) -
         existing_keys = (distinct_plants.select("norm_name").limit(0)
                          .withColumn("plant_key", lit(None).cast("int")))
 
-    # Build basin column using regex / matching rules
     basin_col = lit("Lưu vực khác")
     lower_plant = col("plant_name").cast("string")
 

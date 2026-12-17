@@ -1,40 +1,27 @@
-from datetime import datetime, timedelta
+import os
+import sys
+from datetime import timedelta
 
+import pendulum
 from airflow import DAG
 from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
 from airflow.operators.empty import EmptyOperator
 from airflow.utils.task_group import TaskGroup
 from airflow.models.param import Param
 
-try:
-    from monitoring import (
-        record_task_start_audit,
-        alert_task_failure,
-        alert_task_retry,
-        check_duration_anomaly_and_audit,
-        alert_sla_miss,
-        alert_dag_success,
-        alert_dag_failure,
-        init_audit_table,
-    )
-except ImportError:
-    import sys, os
-    plugin_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "plugins"))
-    if plugin_dir not in sys.path:
-        sys.path.insert(0, plugin_dir)
-    from monitoring import (
-        record_task_start_audit,
-        alert_task_failure,
-        alert_task_retry,
-        check_duration_anomaly_and_audit,
-        alert_sla_miss,
-        alert_dag_success,
-        alert_dag_failure,
-        init_audit_table,
-    )
+_PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "plugins"))
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
 
-# Ensure audit table exists in PostgreSQL
-init_audit_table()
+from monitoring import (
+    record_task_start_audit,
+    alert_task_failure,
+    alert_task_retry,
+    check_duration_anomaly_and_audit,
+    alert_sla_miss,
+    alert_dag_success,
+    alert_dag_failure,
+)
 
 DEFAULT_ARGS = {
     "owner": "data-engineering",
@@ -93,13 +80,12 @@ SPARK_ENV = {
     "WATERMARK_DB_PASSWORD": "lakehouse_control",
 }
 
-
 with DAG(
     dag_id="electricity_lakehouse_pipeline",
     description="Vietnam Electricity Lakehouse Pipeline",
     default_args=DEFAULT_ARGS,
-    start_date=datetime(2026, 9, 22),
-    schedule="0 2 * * *",
+    start_date=pendulum.datetime(2026, 9, 22, tz="Asia/Ho_Chi_Minh"),
+    schedule="0 12 * * *",
     catchup=False,
     params={
         "run_mode": Param(
@@ -120,7 +106,7 @@ with DAG(
     },
     max_active_runs=1,
     max_active_tasks=2,
-    dagrun_timeout=timedelta(hours=2),
+    dagrun_timeout=timedelta(hours=4),
     sla_miss_callback=alert_sla_miss,
     on_success_callback=alert_dag_success,
     on_failure_callback=alert_dag_failure,
@@ -215,7 +201,7 @@ with DAG(
             packages=ICEBERG_PACKAGES, 
             env_vars=SPARK_ENV,
             **SPARK_RESOURCES, 
-            execution_timeout=timedelta(minutes=45), verbose=True,
+            execution_timeout=timedelta(hours=2), verbose=True,
         )
         
         bronze_open_meteo = SparkSubmitOperator(
@@ -470,7 +456,6 @@ with DAG(
             execution_timeout=timedelta(hours=1),
             verbose=True,
         )
-
 
     end = EmptyOperator(task_id="end")
 

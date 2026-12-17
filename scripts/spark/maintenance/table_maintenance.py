@@ -1,10 +1,4 @@
-"""Apache Iceberg Table Maintenance & Governance Procedure.
-
-Operations:
-1. Snapshot Expiration: Purge snapshots older than retention window (default 7 days) while retaining at least 10 snapshots.
-2. Orphan Files Removal: Delete unreferenced data and metadata files older than retention window.
-3. Compaction (Rewrite Data Files): Consolidate small parquet files into optimized partitions.
-"""
+"""Apache Iceberg Table Maintenance & Governance Procedure."""
 import argparse
 from datetime import datetime, timedelta, timezone
 from pyspark.sql import SparkSession
@@ -49,12 +43,12 @@ GOLD_TABLES = [
 ]
 
 
-def expire_snapshots(spark: SparkSession, table_name: str, retention_days: int = 7, retain_last: int = 10) -> None:
+def _expire_snapshots(spark: SparkSession, table_name: str, retention_days: int = 7, retain_last: int = 10) -> None:
     """Expire Iceberg snapshots older than retention_days while preserving retain_last snapshots."""
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=retention_days)
     cutoff_ts = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S.000")
 
-    logger.info(f"Expiring snapshots for {table_name} (older than {cutoff_ts}, retain_last={retain_last})...")
+    logger.info("Expiring snapshots for %s before %s, retaining the latest %d", table_name, cutoff_ts, retain_last)
     try:
         sql = (
             f"CALL nessie.system.expire_snapshots("
@@ -63,17 +57,17 @@ def expire_snapshots(spark: SparkSession, table_name: str, retention_days: int =
             f"retain_last => {retain_last})"
         )
         spark.sql(sql)
-        logger.info(f"  [✓] Expired snapshots successfully on {table_name}")
+        logger.info("Snapshot expiration completed for %s", table_name)
     except Exception as exc:
-        logger.warning(f"Snapshot expiration skipped/failed for {table_name}: {exc}")
+        logger.warning("Could not expire snapshots for %s: %s", table_name, exc)
 
 
-def remove_orphan_files(spark: SparkSession, table_name: str, retention_days: int = 7) -> None:
+def _remove_orphan_files(spark: SparkSession, table_name: str, retention_days: int = 7) -> None:
     """Remove orphaned data and metadata files no longer referenced by any snapshot."""
     cutoff_dt = datetime.now(timezone.utc) - timedelta(days=retention_days)
     cutoff_ts = cutoff_dt.strftime("%Y-%m-%d %H:%M:%S.000")
 
-    logger.info(f"Removing orphan files for {table_name} (older than {cutoff_ts})...")
+    logger.info("Removing orphan files for %s older than %s", table_name, cutoff_ts)
     try:
         sql = (
             f"CALL nessie.system.remove_orphan_files("
@@ -81,23 +75,23 @@ def remove_orphan_files(spark: SparkSession, table_name: str, retention_days: in
             f"older_than => TIMESTAMP '{cutoff_ts}')"
         )
         spark.sql(sql)
-        logger.info(f"  [✓] Orphan files cleanup completed on {table_name}")
+        logger.info("Orphan file cleanup completed for %s", table_name)
     except Exception as exc:
-        logger.warning(f"Orphan files removal skipped/failed for {table_name}: {exc}")
+        logger.warning("Could not remove orphan files for %s: %s", table_name, exc)
 
 
-def rewrite_data_files(spark: SparkSession, table_name: str) -> None:
+def _rewrite_data_files(spark: SparkSession, table_name: str) -> None:
     """Compact small data files to optimize I/O and query performance."""
-    logger.info(f"Compacting data files (rewrite_data_files) for {table_name}...")
+    logger.info("Compacting data files for %s", table_name)
     try:
         sql = f"CALL nessie.system.rewrite_data_files(table => '{table_name}')"
         spark.sql(sql)
-        logger.info(f"  [✓] Compaction completed successfully on {table_name}")
+        logger.info("Data file compaction completed for %s", table_name)
     except Exception as exc:
-        logger.warning(f"Compaction skipped/failed for {table_name}: {exc}")
+        logger.warning("Could not compact data files for %s: %s", table_name, exc)
 
 
-def maintain_table(
+def _maintain_table(
     spark: SparkSession,
     table_name: str,
     retention_days: int = 7,
@@ -107,19 +101,19 @@ def maintain_table(
 ) -> None:
     """Perform full maintenance procedure on a single Iceberg table."""
     if not spark.catalog.tableExists(table_name):
-        logger.info(f"Table {table_name} does not exist. Skipping maintenance.")
+        logger.info("Skipping maintenance for %s: table does not exist", table_name)
         return
 
-    logger.info(f"\n--- Maintaining Iceberg Table: {table_name} ---")
+    logger.info("Starting maintenance for %s", table_name)
 
     if do_compaction:
-        rewrite_data_files(spark, table_name)
+        _rewrite_data_files(spark, table_name)
 
     if do_expire:
-        expire_snapshots(spark, table_name, retention_days=retention_days)
+        _expire_snapshots(spark, table_name, retention_days=retention_days)
 
     if do_orphans:
-        remove_orphan_files(spark, table_name, retention_days=retention_days)
+        _remove_orphan_files(spark, table_name, retention_days=retention_days)
 
 
 def main():
@@ -145,9 +139,9 @@ def main():
         else:
             targets = SILVER_TABLES + GOLD_TABLES
 
-        logger.info(f"Starting Iceberg table maintenance for {len(targets)} tables (Retention: {args.retention_days} days)...")
+        logger.info("Starting maintenance for %d tables with %d-day retention", len(targets), args.retention_days)
         for tbl in targets:
-            maintain_table(
+            _maintain_table(
                 spark=spark,
                 table_name=tbl,
                 retention_days=args.retention_days,
@@ -155,7 +149,7 @@ def main():
                 do_expire=not args.skip_expire,
                 do_orphans=not args.skip_orphans,
             )
-        logger.info("All table maintenance procedures finished successfully.")
+        logger.info("Maintenance run completed for %d tables", len(targets))
     finally:
         spark.stop()
 

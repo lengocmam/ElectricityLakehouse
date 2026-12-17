@@ -1,38 +1,25 @@
-"""Lakehouse Disaster Recovery, Database Backup & Iceberg Maintenance DAG.
+"""Lakehouse Disaster Recovery, Database Backup & Iceberg Maintenance DAG."""
+import os
+import sys
+from datetime import timedelta
 
-Schedule: Daily at 04:00 AM (after the Medallion Pipeline finishes).
-Tasks:
-1. backup_control_db: Dumps PostgreSQL metadata (watermark, audit) and uploads compressed backup to MinIO S3.
-2. iceberg_maintenance: Consolidates small files (rewrite_data_files), expires snapshots older than 7 days, and cleans orphan files.
-"""
-from datetime import datetime, timedelta
-
+import pendulum
 from airflow import DAG
 from airflow.operators.bash import BashOperator
 from airflow.providers.apache.spark.operators.spark_submit import SparkSubmitOperator
 
-try:
-    from monitoring import (
-        record_task_start_audit,
-        alert_task_failure,
-        alert_task_retry,
-        check_duration_anomaly_and_audit,
-        alert_dag_success,
-        alert_dag_failure,
-    )
-except ImportError:
-    import sys, os
-    plugin_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "plugins"))
-    if plugin_dir not in sys.path:
-        sys.path.insert(0, plugin_dir)
-    from monitoring import (
-        record_task_start_audit,
-        alert_task_failure,
-        alert_task_retry,
-        check_duration_anomaly_and_audit,
-        alert_dag_success,
-        alert_dag_failure,
-    )
+_PLUGIN_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "plugins"))
+if _PLUGIN_DIR not in sys.path:
+    sys.path.insert(0, _PLUGIN_DIR)
+
+from monitoring import (
+    record_task_start_audit,
+    alert_task_failure,
+    alert_task_retry,
+    check_duration_anomaly_and_audit,
+    alert_dag_success,
+    alert_dag_failure,
+)
 
 DEFAULT_ARGS = {
     "owner": "data-engineering",
@@ -88,8 +75,8 @@ with DAG(
     dag_id="lakehouse_maintenance_and_backup",
     description="Daily Control DB Backup & Iceberg Lakehouse Maintenance",
     default_args=DEFAULT_ARGS,
-    start_date=datetime(2026, 9, 22),
-    schedule="0 4 * * *",
+    start_date=pendulum.datetime(2026, 9, 22, tz="Asia/Ho_Chi_Minh"),
+    schedule="0 15 * * *",
     catchup=False,
     max_active_runs=1,
     on_success_callback=alert_dag_success,
@@ -104,6 +91,7 @@ with DAG(
             "--bucket warehouse --prefix backups/postgres/"
         ),
         env={
+            "PYTHONPATH": SPARK_APP_DIR,
             "WATERMARK_DB_HOST": "postgres",
             "WATERMARK_DB_PORT": "5432",
             "WATERMARK_DB_NAME": "lakehouse_control",

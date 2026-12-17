@@ -1,9 +1,4 @@
-"""Data Quality Control, Circuit Breakers & Volume Skew Detection for Silver Layer.
-
-Protections:
-1. Quality Circuit Breaker: Automatically halts write operations if reject rate exceeds threshold (default 10%).
-2. Volume Skew / Drop Detector: Detects significant volume drop (> 30%) compared to 7-day historical average.
-"""
+"""Data Quality Control, Circuit Breakers & Volume Skew Detection for Silver Layer."""
 from datetime import datetime
 from typing import Optional
 from pyspark.sql import DataFrame, SparkSession
@@ -25,21 +20,7 @@ def enforce_quality_circuit_breaker(
     reject_count: int,
     max_reject_ratio: float = 0.10,
 ) -> float:
-    """
-    Enforce Quality Circuit Breaker on the cleaned dataset.
-
-    Args:
-        dataset_name: Name of the Silver dataset.
-        valid_count: Number of records meeting all quality rules.
-        reject_count: Number of records failing quality rules.
-        max_reject_ratio: Maximum allowable ratio of rejected rows (default 0.10 = 10%).
-
-    Returns:
-        The calculated reject ratio.
-
-    Raises:
-        QualityCircuitBreakerError: If reject_count / total_count > max_reject_ratio.
-    """
+    """Enforce Quality Circuit Breaker on the cleaned dataset."""
     total_count = valid_count + reject_count
     if total_count == 0:
         logger.warning(f"Circuit Breaker Check [{dataset_name}]: Batch contains 0 records.")
@@ -73,20 +54,7 @@ def detect_volume_skew(
     run_date: str | None = None,
     max_drop_ratio: float = 0.30,
 ) -> Optional[float]:
-    """
-    Detect significant volume drops compared to the 7-day average of historical daily partition row counts.
-
-    Args:
-        spark: Active SparkSession.
-        dataset_name: Dataset name for logging.
-        table_name: Target Iceberg Silver table.
-        current_count: Total records in current batch.
-        run_date: Date string (YYYY-MM-DD) of the current run partition.
-        max_drop_ratio: Threshold drop ratio to flag warning (default 0.30 = 30%).
-
-    Returns:
-        Drop ratio if drop exceeds max_drop_ratio, else None.
-    """
+    """Detect significant volume drops compared to the 7-day average of historical daily partition row counts."""
     if not spark.catalog.tableExists(table_name):
         logger.info(f"Volume Skew Check [{dataset_name}]: Table {table_name} does not exist yet (Initial run).")
         return None
@@ -100,7 +68,6 @@ def detect_volume_skew(
         if run_date:
             hist_df = hist_df.filter(col("data_date") < to_date(lit(run_date)))
 
-        # Group by data_date and get last 7 distinct days
         daily_counts = (
             hist_df.groupBy("data_date")
             .agg(count(lit(1)).alias("day_count"))

@@ -29,7 +29,6 @@ def transform_fact_load_hourly(
 
     day_region_window = Window.partitionBy("date_key", "region_key")
     ts_window = Window.partitionBy("region_key").orderBy("observation_timestamp")
-    # Deterministic surrogate key: parallel O(1), eliminates single-partition shuffle bottleneck
     surrogate_key = abs(hash(col("date_key"), col("time_key"), col("region_key"))).cast("int")
 
     result = (

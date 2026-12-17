@@ -45,11 +45,7 @@ def record_task_metrics(
     status: Optional[str] = None,
     error_message: Optional[str] = None,
 ) -> None:
-    """Record processing metrics from Spark tasks into pipeline_task_audit.
-
-    Uses UPSERT on (dag_id, task_id, run_id, try_number) to update metrics.
-    NO_DATA is a processing hint; the Airflow callback owns the final state.
-    """
+    """Record processing metrics from Spark tasks into pipeline_task_audit."""
     dag_id, task_id, airflow_run_id, try_number = _get_airflow_context()
 
     if not task_id or not airflow_run_id:
@@ -119,7 +115,6 @@ def start_ingestion_log(
     clean_end = _clean_param(end_date)
     norm_dataset = dataset_name.replace("-", "_")
 
-    # Resolve Airflow task identifiers if available, or fallback to standalone defaults
     dag_id, task_id, airflow_run_id, try_number = _get_airflow_context(
         fallback_task_id=f"bronze_ingestion.ingest_{norm_dataset}",
         fallback_run_id=run_id,

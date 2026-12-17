@@ -1,5 +1,4 @@
 from pyspark.sql import DataFrame
-from pyspark.sql.window import Window
 
 from gold.gold_utils import build_date_key
 from pyspark.sql.functions import (
@@ -13,7 +12,6 @@ def transform_fact_hydro_status(
     dim_plant_df: DataFrame,
 ) -> DataFrame:
     """Transform silver hydro reservoir data into fact_hydro_status."""
-    # Parse observation hour from string format "HH:mm" (e.g., "23:00")
     obs_time_col = when(
         col("observation_time").isNotNull() & col("observation_time").rlike(r"^\d{1,2}:\d{2}"),
         split(col("observation_time"), ":").getItem(0).cast("int"),
@@ -33,7 +31,6 @@ def transform_fact_hydro_status(
         .withColumn("observation_time_key", obs_time_col.cast("int"))
     )
 
-    # Deterministic surrogate key: parallel O(1), eliminates single-partition shuffle bottleneck
     surrogate_key = abs(hash(col("date_key"), col("observation_time_key"), col("plant_key"))).cast("int")
 
     result = (

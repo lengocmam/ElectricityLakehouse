@@ -37,5 +37,6 @@ def clean_power_hourly(df: DataFrame) -> tuple[DataFrame, DataFrame]:
         range_conditions=[
             (col("generation_power_mw") < 0, "POWER_NEGATIVE"),
         ],
+        dedup_order_by=[col("bronze_key").desc()],
     )
     return valid, reject

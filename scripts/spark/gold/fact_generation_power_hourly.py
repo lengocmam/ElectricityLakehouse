@@ -4,8 +4,9 @@ from pyspark.sql import DataFrame
 from pyspark.sql.window import Window
 
 from gold.dim_energy_source import source_key_from_name
+from gold.gold_utils import build_date_key, build_time_key
 from pyspark.sql.functions import (
-    abs, col, date_format, dense_rank, expr, hash, hour,
+    abs, col, dense_rank, expr, hash,
     lag, minute, round, second, sum, when,
 )
 
@@ -25,8 +26,8 @@ def transform_fact_generation_power_hourly(source_df: DataFrame) -> DataFrame:
     surrogate_key = abs(hash(col("date_key"), col("time_key"), col("energy_source_key"))).cast("int")
     prepared = (
         hourly.withColumn("energy_source_key", energy_key)
-        .withColumn("date_key", date_format("data_date", "yyyyMMdd").cast("int"))
-        .withColumn("time_key", hour(timestamp).cast("int"))
+        .withColumn("date_key", build_date_key(col("data_date")))
+        .withColumn("time_key", build_time_key(timestamp))
         .withColumn("generation_power_key", surrogate_key)
     )
     hour_window = Window.partitionBy("date_key", "time_key")

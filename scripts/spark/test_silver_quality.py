@@ -4,11 +4,9 @@ import sys
 import json
 from datetime import date, datetime, timedelta
 
-# Ensure UTF-8 output on Windows
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-# Point PySpark to active Python executable
 os.environ["PYSPARK_PYTHON"] = sys.executable
 os.environ["PYSPARK_DRIVER_PYTHON"] = sys.executable
 
@@ -26,17 +24,14 @@ from silver.quality_control import (
 def test_circuit_breaker():
     print("[TEST 1/2] Testing Quality Circuit Breaker...")
 
-    # Case 1: Healthy batch (5% reject) -> Should PASS
     rate = enforce_quality_circuit_breaker("test_dataset", valid_count=95, reject_count=5, max_reject_ratio=0.10)
     assert abs(rate - 0.05) < 1e-4, f"Expected 0.05, got {rate}"
     print("  ✓ Healthy batch (5% reject): PASSED")
 
-    # Case 2: Exact boundary (10% reject) -> Should PASS
     rate = enforce_quality_circuit_breaker("test_dataset", valid_count=90, reject_count=10, max_reject_ratio=0.10)
     assert abs(rate - 0.10) < 1e-4, f"Expected 0.10, got {rate}"
     print("  ✓ Boundary batch (10% reject): PASSED")
 
-    # Case 3: Breached batch (15% reject) -> Should RAISE QualityCircuitBreakerError
     tripped = False
     try:
         enforce_quality_circuit_breaker("test_dataset", valid_count=85, reject_count=15, max_reject_ratio=0.10)
@@ -48,8 +43,8 @@ def test_circuit_breaker():
     print("  ✓ Circuit Breaker Test 100% SUCCESS")
 
 
-def test_nsmo_power_parser():
-    from bronze.nsmo_power import EXPECTED_SOURCES, parse_report_payload
+def test_nsmo_power_envelope_validator():
+    from bronze.nsmo_power import EXPECTED_SOURCES, validate_report_payload
     day = date(2026, 11, 5)
     first = datetime.combine(day, datetime.min.time()) + timedelta(minutes=30)
     stamps = [(first + timedelta(minutes=30 * i)).isoformat(timespec="seconds") for i in range(48)]
@@ -58,29 +53,19 @@ def test_nsmo_power_parser():
         for name in sorted(EXPECTED_SOURCES)
     ]}}
     raw = json.dumps(payload, ensure_ascii=False)
-    rows, issue = parse_report_payload(raw)
-    assert issue is None and len(rows) == 576
-    assert len({(source, stamp) for source, stamp, _ in rows}) == 576
-    assert parse_report_payload(raw.replace('"success": true', '"success": true, "success": true', 1))[1].startswith("INVALID_JSON")
-    payload["result"]["data"][0]["congSuat"].pop(stamps[0])
-    partial_rows, issue = parse_report_payload(json.dumps(payload, ensure_ascii=False))
-    assert issue is None and len(partial_rows) == 575
-    payload["result"]["data"][0]["congSuat"][stamps[0]] = 0.0
-    for item in payload["result"]["data"]:
-        item["congSuat"] = {stamp: 0.0 for stamp in stamps}
-    zero_rows, issue = parse_report_payload(json.dumps(payload, ensure_ascii=False))
-    assert issue is None and len(zero_rows) == 576
-    payload["result"]["data"][0]["congSuat"][stamps[0]] = -0.5
-    assert parse_report_payload(json.dumps(payload, ensure_ascii=False))[1] is None
+    sources, issue = validate_report_payload(raw)
+    assert issue is None and len(sources) == len(EXPECTED_SOURCES)
+    assert validate_report_payload("{invalid json")[1].startswith("INVALID_JSON")
+    assert validate_report_payload(json.dumps({"success": True, "result": {"status": False, "data": []}}))[1] == "API_STATUS_INVALID"
 
 
 def test_nsmo_power_contract_and_grain():
-    from bronze.nsmo_power import EXPECTED_SOURCES, parse_report_payload
+    from bronze.nsmo_power import EXPECTED_SOURCES
     from silver.extract_power_hourly import extract_power_hourly
     from silver.clean_power_hourly import clean_power_hourly
     from gold.fact_generation_power_hourly import transform_fact_generation_power_hourly
     from pyspark.sql import SparkSession
-    from pyspark.sql import functions as F
+    from pyspark.sql.functions import col, lit
 
     report_date = date(2026, 11, 5)
     first = datetime.combine(report_date, datetime.min.time()) + timedelta(minutes=30)
@@ -91,13 +76,6 @@ def test_nsmo_power_contract_and_grain():
         for name in sorted(EXPECTED_SOURCES)
     ]}}
     raw = json.dumps(payload, ensure_ascii=False)
-    rows, issue = parse_report_payload(raw)
-    assert issue is None and len(rows) == 576
-    assert parse_report_payload(raw.replace('"success": true', '"success": true, "success": true', 1))[1].startswith("INVALID_JSON")
-    payload["result"]["data"][0]["congSuat"].pop(stamps[0])
-    partial_rows, issue = parse_report_payload(json.dumps(payload, ensure_ascii=False))
-    assert issue is None and len(partial_rows) == 575
-    payload["result"]["data"][0]["congSuat"][stamps[0]] = 0.0
 
     spark = SparkSession.builder.master("local[1]").appName("nsmo_mix_test").getOrCreate()
     try:
@@ -108,17 +86,17 @@ def test_nsmo_power_contract_and_grain():
         valid, rejected = clean_power_hourly(extract_power_hourly(bronze))
         assert rejected.count() == 0
         assert valid.count() == 576
-        assert valid.where(F.col("data_date") == F.lit(report_date + timedelta(days=1))).count() == 12
+        assert valid.where(col("data_date") == lit(report_date + timedelta(days=1))).count() == 12
         fact = transform_fact_generation_power_hourly(valid)
         assert fact.count() == 288
         assert fact.select("energy_source_key").distinct().count() == 12
-        boundary = fact.where((F.col("date_key") == 20261106) & (F.col("time_key") == 0))
+        boundary = fact.where((col("date_key") == 20261106) & (col("time_key") == 0))
         assert boundary.count() == 12
         assert boundary.select("date_key", "time_key").first() == (20261106, 0)
         assert {row.date_key for row in fact.select("date_key").distinct().collect()} == {
             20261105, 20261106
         }
-        assert fact.where((F.col("date_key") == 20261105) & (F.col("time_key") == 1)).select(
+        assert fact.where((col("date_key") == 20261105) & (col("time_key") == 1)).select(
             "generation_power_mw").first()[0] == 1.0
 
         payload["result"]["data"][0]["congSuat"][stamps[1]] = -0.5
@@ -143,7 +121,7 @@ def test_nsmo_load_half_hour_silver_exact_hour_gold():
     from gold.fact_load_hourly import transform_fact_load_hourly
     from gold.dim_region import generate_dim_region
     from pyspark.sql import SparkSession
-    from pyspark.sql import functions as F
+    from pyspark.sql.functions import col, lit
 
     spark = SparkSession.builder.master("local[1]").appName("nsmo_load_test").getOrCreate()
     try:
@@ -164,15 +142,15 @@ def test_nsmo_load_half_hour_silver_exact_hour_gold():
         assert valid.count() == 12
         gold = transform_fact_load_hourly(valid, generate_dim_region(spark))
         assert gold.count() == 8
-        assert gold.where(F.col("load_mw") == 900.0).count() == 0
-        assert gold.where(F.col("date_key") == 20261106).count() == 4
+        assert gold.where(col("load_mw") == 900.0).count() == 0
+        assert gold.where(col("date_key") == 20261106).count() == 4
     finally:
         spark.stop()
 
 
 if __name__ == "__main__":
     test_circuit_breaker()
-    test_nsmo_power_parser()
+    test_nsmo_power_envelope_validator()
     test_nsmo_power_contract_and_grain()
     test_nsmo_load_half_hour_silver_exact_hour_gold()
     print("\n>>> ALL QUALITY CONTROL UNIT TESTS PASSED! <<<")

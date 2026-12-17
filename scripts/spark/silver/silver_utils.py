@@ -2,14 +2,28 @@ from collections.abc import Iterable
 
 from pyspark.sql import Column, DataFrame, Window
 from pyspark.sql.functions import (
-    col, concat_ws, count, current_timestamp, lit, nullif, regexp_replace,
-    row_number, sha2, struct, to_json, trim, when,
+    col, concat_ws, count, current_timestamp, lit, nullif, regexp_extract_all,
+    regexp_replace, row_number, sha2, struct, to_json, transform, trim, when,
 )
 
 
 def normalize_text(column: Column) -> Column:
     """Execute normalize text logic."""
     return trim(regexp_replace(column, r"\s+", " "))
+
+
+def html_text(column: Column) -> Column:
+    """Strip HTML tags and non-breaking spaces, collapsing whitespace."""
+    no_tags = regexp_replace(column, "(?is)<[^>]+>", " ")
+    no_nbsp = regexp_replace(no_tags, "(?i)&nbsp;|&#160;", " ")
+    return normalize_text(no_nbsp)
+
+
+def extract_html_table_cells(html_col: Column | str, cell_tag: str = "td") -> Column:
+    """Extract table rows and cleaned text cells from an HTML fragment."""
+    rows = regexp_extract_all(html_col, lit("(?is)<tr[^>]*>(.*?)</tr>"), 1)
+    cell_pattern = lit(f"(?is)<{cell_tag}[^>]*>(.*?)</{cell_tag}>")
+    return transform(rows, lambda row: transform(regexp_extract_all(row, cell_pattern, 1), html_text))
 
 
 def stable_hash(columns: Iterable[str]) -> Column:

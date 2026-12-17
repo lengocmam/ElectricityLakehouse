@@ -1,13 +1,10 @@
-from pyspark.sql import DataFrame, functions as F
+from pyspark.sql import DataFrame
 from pyspark.sql.functions import (
-    element_at, explode, filter, lit, nullif, regexp_extract_all,
-    regexp_replace, size, to_date, transform, trim,
+    element_at, explode, filter, lit, nullif,
+    regexp_replace, size, to_date, trim,
 )
 
-
-def _html_text(column):
-    """Execute html text logic."""
-    return trim(regexp_replace(regexp_replace(regexp_replace(column, "(?is)<[^>]+>", " "), "(?i)&nbsp;|&#160;", " "), "\\s+", " "))
+from silver.silver_utils import extract_html_table_cells
 
 
 def _nullable_decimal(column):
@@ -23,8 +20,7 @@ def _nullable_int(column):
 
 def extract_evn_hydro(df: DataFrame) -> DataFrame:
     """Return one row per plant and source snapshot day, with all nine raw measures."""
-    rows = regexp_extract_all("raw", lit("(?is)<tr[^>]*>(.*?)</tr>"), 1)
-    cells = transform(rows, lambda row: transform(regexp_extract_all(row, lit("(?is)<td[^>]*>(.*?)</td>"), 1), _html_text))
+    cells = extract_html_table_cells("raw")
     plant = explode(filter(cells, lambda row: size(row) == lit(11)))
     return (df.select("bronze_key", "source_data_date", plant.alias("plant_row"))
         .select(

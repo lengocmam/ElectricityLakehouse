@@ -9,7 +9,7 @@ from pyspark.sql.functions import (
 )
 
 
-def map_period_key(col: Column) -> Column:
+def _map_period_key(col: Column) -> Column:
     """Map period name to Dim_period key."""
     return (
         when(lower(trim(col)) == "midday_off_peak", 1)
@@ -26,13 +26,12 @@ def transform_fact_generation_power_daily(
         power_df
         .withColumn("date_key", build_date_key(col("data_date")))
         .withColumn("energy_source_key", source_key_from_name(col("generation_source"), "EVN"))
-        .withColumn("period_key", map_period_key(col("period")))
+        .withColumn("period_key", _map_period_key(col("period")))
         .withColumn("generation_power_mw", col("dispatched_power_mw").cast("float"))
     )
 
     day_period_window = Window.partitionBy("date_key", "period_key")
     source_period_window = Window.partitionBy("energy_source_key", "period_key").orderBy("date_key")
-    # Deterministic surrogate key: parallel O(1), eliminates single-partition shuffle bottleneck
     surrogate_key = abs(hash(col("date_key"), col("period_key"), col("energy_source_key"))).cast("int")
 
     period_total_power = sum("generation_power_mw").over(day_period_window)

@@ -18,7 +18,7 @@ from gold.fact_generation_daily import transform_fact_generation_daily
 from gold.fact_generation_power_daily import transform_fact_generation_power_daily
 
 
-def get_dimension(spark: SparkSession, dim_name: str) -> DataFrame:
+def _get_dimension(spark: SparkSession, dim_name: str) -> DataFrame:
     """Load or generate dimension table DataFrame."""
     gold_table = f"nessie.gold.{dim_name}"
     if spark.catalog.tableExists(gold_table):
@@ -41,7 +41,7 @@ def get_dimension(spark: SparkSession, dim_name: str) -> DataFrame:
 
 
 def load_hourly(spark: SparkSession, source_df: DataFrame) -> DataFrame:
-    dim_region_df = get_dimension(spark, "dim_region")
+    dim_region_df = _get_dimension(spark, "dim_region")
     return transform_fact_load_hourly(source_df, dim_region_df)
 
 
@@ -51,17 +51,17 @@ def generation_power_hourly(spark: SparkSession, source_df: DataFrame) -> DataFr
 
 
 def weather_hourly(spark: SparkSession, source_df: DataFrame) -> DataFrame:
-    dim_location_df = get_dimension(spark, "dim_location")
+    dim_location_df = _get_dimension(spark, "dim_location")
     return transform_fact_weather_hourly(source_df, dim_location_df)
 
 
 def weather_daily(spark: SparkSession, source_df: DataFrame) -> DataFrame:
-    dim_location_df = get_dimension(spark, "dim_location")
+    dim_location_df = _get_dimension(spark, "dim_location")
     return transform_fact_weather_daily(source_df, dim_location_df)
 
 
 def hydro_status(spark: SparkSession, source_df: DataFrame) -> DataFrame:
-    dim_plant_df = get_dimension(spark, "dim_plant")
+    dim_plant_df = _get_dimension(spark, "dim_plant")
     return transform_fact_hydro_status(source_df, dim_plant_df)
 
 

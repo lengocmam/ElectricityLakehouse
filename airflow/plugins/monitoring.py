@@ -1,40 +1,24 @@
-"""Pipeline Monitoring, Anomaly Detection & Alerting Module for Lakehouse.
-
-Features:
-- Historical duration baseline computation (Mean, StdDev).
-- Task duration anomaly detection (Spike / Dynamic Thresholding).
-- PostgreSQL audit logging into `pipeline_task_audit`.
-- DAG run lifecycle audit logging into `pipeline_dag_audit`.
-- Alert event history logging into `alert_event`.
-- Table/Dataset level data lineage tracking into `data_lineage`.
-- Multi-channel notification dispatcher (Telegram Bot / Webhook / Airflow Logger).
-- Airflow Callbacks: on_failure, on_retry, on_success, sla_miss, dag_success, dag_failure.
-"""
+"""Pipeline Monitoring, Anomaly Detection & Alerting Module for Lakehouse."""
+from contextlib import contextmanager
+from datetime import date, datetime, timezone
 import json
-import time
 import logging
 import math
 import os
 import re
-import urllib.error
-import urllib.parse
+import time
+from typing import Any, Iterator, Optional
 import urllib.request
-from datetime import date, datetime, timezone
-from typing import Any, Optional
 
 logger = logging.getLogger(__name__)
 
-# Try psycopg2 or psycopg3
 try:
     import psycopg2
-    from psycopg2.extras import RealDictCursor
 except ImportError:
     try:
         import psycopg as psycopg2
-        RealDictCursor = None
     except ImportError:
         psycopg2 = None
-        RealDictCursor = None
 
 
 def _get_db_connection(max_retries: int = 3, retry_delay: float = 0.5):
@@ -43,35 +27,43 @@ def _get_db_connection(max_retries: int = 3, retry_delay: float = 0.5):
         logger.warning("Neither psycopg2 nor psycopg is installed. Monitoring DB logging disabled.")
         return None
 
-    host = os.environ.get("WATERMARK_DB_HOST", "postgres")
-    port = os.environ.get("WATERMARK_DB_PORT", "5432")
-    dbname = os.environ.get("WATERMARK_DB_NAME", "lakehouse_control")
-    user = os.environ.get("WATERMARK_DB_USER", "lakehouse_control")
-    password = os.environ.get("WATERMARK_DB_PASSWORD", "lakehouse_control")
-
     last_exc = None
     for attempt in range(1, max_retries + 1):
         try:
-            conn = psycopg2.connect(
-                host=host,
-                port=port,
-                dbname=dbname,
-                user=user,
-                password=password,
+            return psycopg2.connect(
+                host=os.environ.get("WATERMARK_DB_HOST", "postgres"),
+                port=os.environ.get("WATERMARK_DB_PORT", "5432"),
+                dbname=os.environ.get("WATERMARK_DB_NAME", "lakehouse_control"),
+                user=os.environ.get("WATERMARK_DB_USER", "lakehouse_control"),
+                password=os.environ.get("WATERMARK_DB_PASSWORD", "lakehouse_control"),
                 connect_timeout=3,
             )
-            return conn
         except Exception as exc:
             last_exc = exc
             if attempt < max_retries:
                 time.sleep(retry_delay * attempt)
 
-    logger.warning(f"Could not connect to monitoring database after {max_retries} attempts: {last_exc}")
+    logger.warning("Could not connect to monitoring database after %d attempts: %s", max_retries, last_exc)
     return None
 
 
+@contextmanager
+def _db_cursor() -> Iterator[Any]:
+    """Yield a transactional DB cursor or None if the monitoring DB is unavailable."""
+    conn = _get_db_connection()
+    if not conn:
+        yield None
+        return
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                yield cur
+    finally:
+        conn.close()
+
+
 def _clean_param_val(val: Any) -> Any:
-    """Normalize parameter values: turn string 'None', empty string or None into None."""
+    """Normalize parameter values: turn string 'None'/'null'/empty into None."""
     if val is None:
         return None
     if isinstance(val, str) and val.strip() in ("", "None", "null", "NULL"):
@@ -79,191 +71,43 @@ def _clean_param_val(val: Any) -> Any:
     return val
 
 
-def init_monitoring_tables():
-    """Ensure all monitoring, audit, alert, and lineage tables exist and are up to date."""
-    conn = _get_db_connection()
-    if not conn:
-        return
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                # 1. Base pipeline_task_audit table and columns
-                cur.execute(
-                    """
-                    CREATE TABLE IF NOT EXISTS pipeline_task_audit (
-                        audit_id SERIAL PRIMARY KEY,
-                        dag_id VARCHAR(100) NOT NULL,
-                        task_id VARCHAR(100) NOT NULL,
-                        run_id VARCHAR(150) NOT NULL,
-                        logical_date TIMESTAMPTZ,
-                        start_time TIMESTAMPTZ,
-                        end_time TIMESTAMPTZ,
-                        duration_seconds DOUBLE PRECISION,
-                        baseline_avg_seconds DOUBLE PRECISION,
-                        state VARCHAR(20) NOT NULL,
-                        try_number INT NOT NULL DEFAULT 1,
-                        is_anomaly BOOLEAN DEFAULT FALSE,
-                        anomaly_reason TEXT,
-                        error_message TEXT,
-                        dataset_name VARCHAR(100),
-                        records_read BIGINT,
-                        records_written BIGINT,
-                        records_rejected BIGINT,
-                        mode VARCHAR(50),
-                        start_date DATE,
-                        end_date DATE,
-                        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                        CONSTRAINT uq_pipeline_task_audit_try UNIQUE (dag_id, task_id, run_id, try_number)
-                    );
-
-                    -- Auto-migrate columns if table already existed without new schema
-                    ALTER TABLE pipeline_task_audit ADD COLUMN IF NOT EXISTS dataset_name VARCHAR(100);
-                    ALTER TABLE pipeline_task_audit ADD COLUMN IF NOT EXISTS records_read BIGINT;
-                    ALTER TABLE pipeline_task_audit ADD COLUMN IF NOT EXISTS records_written BIGINT;
-                    ALTER TABLE pipeline_task_audit ADD COLUMN IF NOT EXISTS records_rejected BIGINT;
-                    ALTER TABLE pipeline_task_audit ADD COLUMN IF NOT EXISTS mode VARCHAR(50);
-                    ALTER TABLE pipeline_task_audit ADD COLUMN IF NOT EXISTS start_date DATE;
-                    ALTER TABLE pipeline_task_audit ADD COLUMN IF NOT EXISTS end_date DATE;
-
-                    ALTER TABLE pipeline_task_audit DROP CONSTRAINT IF EXISTS uq_pipeline_task_audit_try;
-                    ALTER TABLE pipeline_task_audit ADD CONSTRAINT uq_pipeline_task_audit_try UNIQUE (dag_id, task_id, run_id, try_number);
-
-                    CREATE INDEX IF NOT EXISTS idx_audit_task_time ON pipeline_task_audit(task_id, start_time DESC);
-                    CREATE INDEX IF NOT EXISTS idx_audit_dag_task_time ON pipeline_task_audit(dag_id, task_id, start_time DESC);
-                    CREATE INDEX IF NOT EXISTS idx_audit_dag_run ON pipeline_task_audit(dag_id, run_id);
-                    CREATE INDEX IF NOT EXISTS idx_audit_task_state ON pipeline_task_audit(state);
-                    CREATE INDEX IF NOT EXISTS idx_audit_dataset ON pipeline_task_audit(dataset_name) WHERE dataset_name IS NOT NULL;
-
-                    -- 2. pipeline_dag_audit table
-                    CREATE TABLE IF NOT EXISTS pipeline_dag_audit (
-                        audit_id SERIAL PRIMARY KEY,
-                        dag_id VARCHAR(100) NOT NULL,
-                        run_id VARCHAR(150) NOT NULL,
-                        logical_date TIMESTAMPTZ,
-                        run_type VARCHAR(50),
-                        start_time TIMESTAMPTZ,
-                        end_time TIMESTAMPTZ,
-                        duration_seconds DOUBLE PRECISION,
-                        state VARCHAR(20) NOT NULL,
-                        error_message TEXT,
-                        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                        CONSTRAINT uq_pipeline_dag_audit UNIQUE (dag_id, run_id)
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_dag_audit_lookup ON pipeline_dag_audit(dag_id, start_time DESC);
-                    CREATE INDEX IF NOT EXISTS idx_dag_audit_state ON pipeline_dag_audit(state);
-
-                    -- 3. alert_event table
-                    CREATE TABLE IF NOT EXISTS alert_event (
-                        alert_id SERIAL PRIMARY KEY,
-                        dag_id VARCHAR(100),
-                        task_id VARCHAR(100),
-                        run_id VARCHAR(150),
-                        dataset_name VARCHAR(100),
-                        alert_type VARCHAR(50) NOT NULL,
-                        severity VARCHAR(20) NOT NULL DEFAULT 'INFO',
-                        status VARCHAR(20) NOT NULL DEFAULT 'OPEN',
-                        message TEXT NOT NULL,
-                        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                        resolved_at TIMESTAMPTZ,
-                        notification_status VARCHAR(20) DEFAULT 'PENDING',
-                        notification_error TEXT
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_alert_event_lookup ON alert_event(dag_id, task_id, run_id);
-                    CREATE INDEX IF NOT EXISTS idx_alert_event_created ON alert_event(created_at DESC);
-                    CREATE INDEX IF NOT EXISTS idx_alert_event_type ON alert_event(alert_type, severity);
-                    CREATE INDEX IF NOT EXISTS idx_alert_event_status ON alert_event(status);
-
-                    -- 4. data_lineage table
-                    CREATE TABLE IF NOT EXISTS data_lineage (
-                        lineage_id SERIAL PRIMARY KEY,
-                        run_id VARCHAR(150),
-                        dag_id VARCHAR(100) NOT NULL,
-                        task_id VARCHAR(100) NOT NULL,
-                        source_name VARCHAR(150) NOT NULL,
-                        source_layer VARCHAR(50) NOT NULL,
-                        target_name VARCHAR(150) NOT NULL,
-                        target_layer VARCHAR(50) NOT NULL,
-                        transformation_name VARCHAR(150),
-                        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
-                        CONSTRAINT uq_data_lineage UNIQUE (dag_id, task_id, run_id, source_name, target_name)
-                    );
-                    CREATE INDEX IF NOT EXISTS idx_data_lineage_target ON data_lineage(target_name, created_at DESC);
-                    CREATE INDEX IF NOT EXISTS idx_data_lineage_source ON data_lineage(source_name, created_at DESC);
-                    CREATE INDEX IF NOT EXISTS idx_data_lineage_dag_run ON data_lineage(dag_id, run_id);
-
-                    -- 5. Last Silver snapshot fully published by each Gold fact
-                    CREATE TABLE IF NOT EXISTS gold_silver_snapshot_checkpoint (
-                        fact_name VARCHAR(128) PRIMARY KEY,
-                        silver_table VARCHAR(255) NOT NULL,
-                        last_processed_snapshot_id BIGINT NOT NULL,
-                        updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
-                    );
-
-                    -- 6. Reconciliation view for incomplete or abnormal audits
-                    DROP VIEW IF EXISTS v_incomplete_task_audits;
-                    CREATE VIEW v_incomplete_task_audits AS
-                    SELECT
-                        audit_id,
-                        dag_id,
-                        task_id,
-                        run_id,
-                        try_number,
-                        logical_date,
-                        start_time,
-                        end_time,
-                        duration_seconds,
-                        state,
-                        dataset_name,
-                        records_read,
-                        records_written,
-                        records_rejected,
-                        error_message,
-                        CASE
-                            WHEN task_id IN ('start', 'end') OR task_id LIKE '%%maintenance%%' OR task_id LIKE '%%backup%%' 
-                                THEN 'NOT_APPLICABLE'
-                            WHEN state = 'RUNNING' AND start_time < NOW() - INTERVAL '2 hours' 
-                                THEN 'STALE_RUNNING'
-                            WHEN state = 'RUNNING' 
-                                THEN 'IN_PROGRESS'
-                            WHEN state = 'SUCCESS' AND records_written IS NULL 
-                                THEN 'MISSING_METRICS'
-                            WHEN state = 'FAILED' AND records_read IS NULL 
-                                THEN 'FAILED_PRE_EXECUTION'
-                            WHEN state = 'FAILED' AND records_read IS NOT NULL 
-                                THEN 'FAILED_WITH_METRICS'
-                            WHEN state = 'UP_FOR_RETRY' 
-                                THEN 'IN_RETRY'
-                            WHEN state = 'SUCCESS' AND records_written IS NOT NULL 
-                                THEN 'OK'
-                            ELSE 'OK'
-                        END AS audit_status
-                    FROM pipeline_task_audit;
-
-                    """
-                )
-    except Exception as exc:
-        logger.warning(f"Failed to initialize monitoring tables: {exc}")
-    finally:
-        conn.close()
+def _to_float(val: Any) -> Optional[float]:
+    """Safely convert numeric values to float, rejecting booleans and non-numeric types."""
+    if val is None or isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    return float(val)
 
 
-def init_audit_table():
-    """Backward-compatible alias for init_monitoring_tables()."""
-    init_monitoring_tables()
+def _lookup_by_task_id(mapping: dict[str, Any], task_id: str) -> Any:
+    """Resolve full 'group.task' id with fallback to bare 'task' id."""
+    value = mapping.get(task_id)
+    if not value and "." in task_id:
+        value = mapping.get(task_id.split(".")[-1])
+    return value
 
 
-# =============================================================================
-# DATA LINEAGE CATALOG
-# =============================================================================
+def _silver_lineage(bronze_tbl: str, silver_name: str) -> list[tuple[str, str, str, str, str]]:
+    """Build standard Silver main + reject lineage edges from a Bronze table."""
+    src = f"nessie.bronze.{bronze_tbl}"
+    return [
+        (src, "BRONZE", f"nessie.silver.{silver_name}", "SILVER", f"silver/write_silver.py:{silver_name}"),
+        (src, "BRONZE", f"nessie.silver.{silver_name}_reject", "SILVER", f"silver/write_silver.py:{silver_name}_reject"),
+    ]
+
+
+def _gold_fact_lineage(silver_tbl: str, fact_name: str) -> list[tuple[str, str, str, str, str]]:
+    """Build standard Gold fact lineage edge from a Silver table."""
+    return [
+        (f"nessie.silver.{silver_tbl}", "SILVER", f"nessie.gold.{fact_name}", "GOLD", f"gold/write_gold.py:{fact_name}"),
+    ]
+
 
 TASK_DATASET_MAP: dict[str, str] = {
-    # Bronze layer tasks
     "bronze_ingestion.ingest_evn": "evn",
     "bronze_ingestion.ingest_evn_hydro": "evn_hydro",
     "bronze_ingestion.ingest_nsmo_load": "nsmo_load",
     "bronze_ingestion.ingest_nsmo_power": "nsmo_power",
     "bronze_ingestion.ingest_open_meteo": "open_meteo",
-    # Silver layer tasks
     "silver_processing.silver_power_daily": "power_daily",
     "silver_processing.silver_generation": "generation",
     "silver_processing.silver_hydro": "hydro",
@@ -271,7 +115,6 @@ TASK_DATASET_MAP: dict[str, str] = {
     "silver_processing.silver_power_hourly": "power_hourly",
     "silver_processing.silver_weather_daily": "weather_daily",
     "silver_processing.silver_weather_hourly": "weather_hourly",
-    # Gold layer tasks
     "gold_processing.gold_dimensions": "dims",
     "gold_processing.gold_load_hourly": "nsmo_load",
     "gold_processing.gold_generation_power_hourly": "fact_generation_power_hourly",
@@ -282,136 +125,183 @@ TASK_DATASET_MAP: dict[str, str] = {
     "gold_processing.gold_generation_power_daily": "fact_generation_power_daily",
 }
 
+_GENERATED_GOLD_DIMS = (
+    "dim_date",
+    "dim_time",
+    "dim_region",
+    "dim_location",
+    "dim_energy_source",
+    "dim_period",
+)
+
 LINEAGE_REGISTRY: dict[str, list[tuple[str, str, str, str, str]]] = {
-    # Bronze layer tasks
     "bronze_ingestion.ingest_evn": [
-        ("api.evn.com.vn", "SOURCE", "nessie.bronze.evn", "BRONZE", "bronze/ingest_bronze.py:evn")
+        ("api.evn.com.vn", "SOURCE", "nessie.bronze.evn", "BRONZE", "bronze/ingest_bronze.py:evn"),
     ],
     "bronze_ingestion.ingest_evn_hydro": [
-        ("api.evn.com.vn/hydro", "SOURCE", "nessie.bronze.evn_hydro", "BRONZE", "bronze/ingest_bronze.py:evn_hydro")
+        ("api.evn.com.vn/hydro", "SOURCE", "nessie.bronze.evn_hydro", "BRONZE", "bronze/ingest_bronze.py:evn_hydro"),
     ],
     "bronze_ingestion.ingest_nsmo_load": [
-        ("www.nsmo.vn", "SOURCE", "nessie.bronze.nsmo_load", "BRONZE", "bronze/ingest_bronze.py:nsmo_load")
+        ("www.nsmo.vn", "SOURCE", "nessie.bronze.nsmo_load", "BRONZE", "bronze/ingest_bronze.py:nsmo_load"),
     ],
     "bronze_ingestion.ingest_nsmo_power": [
-        ("www.nsmo.vn", "SOURCE", "nessie.bronze.nsmo_power", "BRONZE", "bronze/nsmo_power.py")
+        ("www.nsmo.vn", "SOURCE", "nessie.bronze.nsmo_power", "BRONZE", "bronze/nsmo_power.py"),
     ],
     "bronze_ingestion.ingest_open_meteo": [
-        ("archive-api.open-meteo.com", "SOURCE", "nessie.bronze.open_meteo", "BRONZE", "bronze/ingest_bronze.py:open_meteo")
+        ("archive-api.open-meteo.com", "SOURCE", "nessie.bronze.open_meteo", "BRONZE", "bronze/ingest_bronze.py:open_meteo"),
     ],
-    # Silver layer tasks
-    "silver_processing.silver_power_daily": [
-        ("nessie.bronze.evn", "BRONZE", "nessie.silver.power_daily", "SILVER", "silver/write_silver.py:power_daily"),
-        ("nessie.bronze.evn", "BRONZE", "nessie.silver.power_daily_reject", "SILVER", "silver/write_silver.py:power_daily_reject"),
-    ],
-    "silver_processing.silver_generation": [
-        ("nessie.bronze.evn", "BRONZE", "nessie.silver.generation", "SILVER", "silver/write_silver.py:generation"),
-        ("nessie.bronze.evn", "BRONZE", "nessie.silver.generation_reject", "SILVER", "silver/write_silver.py:generation_reject"),
-    ],
-    "silver_processing.silver_hydro": [
-        ("nessie.bronze.evn_hydro", "BRONZE", "nessie.silver.hydro", "SILVER", "silver/write_silver.py:hydro"),
-        ("nessie.bronze.evn_hydro", "BRONZE", "nessie.silver.hydro_reject", "SILVER", "silver/write_silver.py:hydro_reject"),
-    ],
-    "silver_processing.silver_load": [
-        ("nessie.bronze.nsmo_load", "BRONZE", "nessie.silver.load", "SILVER", "silver/write_silver.py:load"),
-        ("nessie.bronze.nsmo_load", "BRONZE", "nessie.silver.load_reject", "SILVER", "silver/write_silver.py:load_reject"),
-    ],
-    "silver_processing.silver_power_hourly": [
-        ("nessie.bronze.nsmo_power", "BRONZE", "nessie.silver.power_hourly", "SILVER", "silver/write_silver.py:power_hourly"),
-        ("nessie.bronze.nsmo_power", "BRONZE", "nessie.silver.power_hourly_reject", "SILVER", "silver/write_silver.py:power_hourly_reject"),
-    ],
-    "silver_processing.silver_weather_daily": [
-        ("nessie.bronze.open_meteo", "BRONZE", "nessie.silver.weather_daily", "SILVER", "silver/write_silver.py:weather_daily"),
-        ("nessie.bronze.open_meteo", "BRONZE", "nessie.silver.weather_daily_reject", "SILVER", "silver/write_silver.py:weather_daily_reject"),
-    ],
-    "silver_processing.silver_weather_hourly": [
-        ("nessie.bronze.open_meteo", "BRONZE", "nessie.silver.weather_hourly", "SILVER", "silver/write_silver.py:weather_hourly"),
-        ("nessie.bronze.open_meteo", "BRONZE", "nessie.silver.weather_hourly_reject", "SILVER", "silver/write_silver.py:weather_hourly_reject"),
-    ],
-    # Gold layer tasks
+    "silver_processing.silver_power_daily": _silver_lineage("evn", "power_daily"),
+    "silver_processing.silver_generation": _silver_lineage("evn", "generation"),
+    "silver_processing.silver_hydro": _silver_lineage("evn_hydro", "hydro"),
+    "silver_processing.silver_load": _silver_lineage("nsmo_load", "load"),
+    "silver_processing.silver_power_hourly": _silver_lineage("nsmo_power", "power_hourly"),
+    "silver_processing.silver_weather_daily": _silver_lineage("open_meteo", "weather_daily"),
+    "silver_processing.silver_weather_hourly": _silver_lineage("open_meteo", "weather_hourly"),
     "gold_processing.gold_dimensions": [
         ("nessie.silver.hydro", "SILVER", "nessie.gold.dim_plant", "GOLD", "gold/write_gold.py:dim_plant"),
-        ("generator", "SOURCE", "nessie.gold.dim_date", "GOLD", "gold/write_gold.py:dim_date"),
-        ("generator", "SOURCE", "nessie.gold.dim_time", "GOLD", "gold/write_gold.py:dim_time"),
-        ("generator", "SOURCE", "nessie.gold.dim_region", "GOLD", "gold/write_gold.py:dim_region"),
-        ("generator", "SOURCE", "nessie.gold.dim_location", "GOLD", "gold/write_gold.py:dim_location"),
-        ("generator", "SOURCE", "nessie.gold.dim_energy_source", "GOLD", "gold/write_gold.py:dim_energy_source"),
-        ("generator", "SOURCE", "nessie.gold.dim_period", "GOLD", "gold/write_gold.py:dim_period"),
+        *[
+            ("generator", "SOURCE", f"nessie.gold.{dim}", "GOLD", f"gold/write_gold.py:{dim}")
+            for dim in _GENERATED_GOLD_DIMS
+        ],
     ],
-    "gold_processing.gold_load_hourly": [
-        ("nessie.silver.load", "SILVER", "nessie.gold.fact_load_hourly", "GOLD", "gold/write_gold.py:fact_load_hourly"),
-    ],
-    "gold_processing.gold_generation_power_hourly": [
-        ("nessie.silver.power_hourly", "SILVER", "nessie.gold.fact_generation_power_hourly", "GOLD", "gold/write_gold.py:fact_generation_power_hourly"),
-    ],
-    "gold_processing.gold_weather_hourly": [
-        ("nessie.silver.weather_hourly", "SILVER", "nessie.gold.fact_weather_hourly", "GOLD", "gold/write_gold.py:fact_weather_hourly"),
-    ],
-    "gold_processing.gold_weather_daily": [
-        ("nessie.silver.weather_daily", "SILVER", "nessie.gold.fact_weather_daily", "GOLD", "gold/write_gold.py:fact_weather_daily"),
-    ],
-    "gold_processing.gold_hydro_status": [
-        ("nessie.silver.hydro", "SILVER", "nessie.gold.fact_hydro_status", "GOLD", "gold/write_gold.py:fact_hydro_status"),
-    ],
-    "gold_processing.gold_generation_daily": [
-        ("nessie.silver.generation", "SILVER", "nessie.gold.fact_generation_daily", "GOLD", "gold/write_gold.py:fact_generation_daily"),
-    ],
-    "gold_processing.gold_generation_power_daily": [
-        ("nessie.silver.power_daily", "SILVER", "nessie.gold.fact_generation_power_daily", "GOLD", "gold/write_gold.py:fact_generation_power_daily"),
-    ],
+    "gold_processing.gold_load_hourly": _gold_fact_lineage("load", "fact_load_hourly"),
+    "gold_processing.gold_generation_power_hourly": _gold_fact_lineage("power_hourly", "fact_generation_power_hourly"),
+    "gold_processing.gold_weather_hourly": _gold_fact_lineage("weather_hourly", "fact_weather_hourly"),
+    "gold_processing.gold_weather_daily": _gold_fact_lineage("weather_daily", "fact_weather_daily"),
+    "gold_processing.gold_hydro_status": _gold_fact_lineage("hydro", "fact_hydro_status"),
+    "gold_processing.gold_generation_daily": _gold_fact_lineage("generation", "fact_generation_daily"),
+    "gold_processing.gold_generation_power_daily": _gold_fact_lineage("power_daily", "fact_generation_power_daily"),
 }
 
+NSMO_TASKS: frozenset[str] = frozenset({
+    "bronze_ingestion.ingest_nsmo_power",
+    "silver_processing.silver_power_hourly",
+    "gold_processing.gold_generation_power_hourly",
+    "silver_processing.silver_load",
+    "gold_processing.gold_load_hourly",
+})
 
-def record_task_lineage(dag_id: str, task_id: str, run_id: Optional[str],
-                        records_written: Optional[int] = None,
-                        records_rejected: Optional[int] = None) -> None:
+
+def _extract_task_context(context: dict[str, Any], default_mode: Optional[str] = None) -> dict[str, Any]:
+    """Extract normalized task metadata and run parameters from an Airflow callback context."""
+    ti = context.get("task_instance")
+    task = context.get("task")
+    dag = context.get("dag")
+
+    dag_id = dag.dag_id if dag else (ti.dag_id if ti else "unknown_dag")
+    task_id = ti.task_id if ti else "unknown_task"
+    run_id = context.get("run_id") or (ti.run_id if ti else "unknown_run")
+    try_number = ti.try_number if ti else 1
+
+    params = context.get("params") or {}
+    mode = _clean_param_val(params.get("run_mode")) or default_mode
+    start_date = _clean_param_val(params.get("start_date"))
+    end_date = _clean_param_val(params.get("end_date"))
+
+    logical_dt = context.get("logical_date") or context.get("execution_date")
+    fallback_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
+    if start_date is None and fallback_date is not None:
+        start_date = fallback_date
+    if end_date is None and fallback_date is not None:
+        end_date = fallback_date
+
+    return {
+        "ti": ti,
+        "task": task,
+        "dag_id": dag_id,
+        "task_id": task_id,
+        "run_id": run_id,
+        "try_number": try_number,
+        "logical_date": logical_dt,
+        "dataset_name": _lookup_by_task_id(TASK_DATASET_MAP, task_id),
+        "mode": mode,
+        "start_date": start_date,
+        "end_date": end_date,
+    }
+
+
+def _extract_dag_context(context: dict[str, Any]) -> dict[str, Any]:
+    """Extract normalized DAG run metadata from an Airflow DAG-level callback context."""
+    dag = context.get("dag")
+    dag_run = context.get("dag_run")
+    dag_id = dag.dag_id if dag else (dag_run.dag_id if dag_run else "unknown_dag")
+    run_id = dag_run.run_id if dag_run else context.get("run_id", "unknown_run")
+    start_time = dag_run.start_date if dag_run else None
+    end_time = (dag_run.end_date if dag_run else None) or datetime.now(timezone.utc)
+    duration = (end_time - start_time).total_seconds() if (start_time and end_time) else None
+
+    return {
+        "dag_run": dag_run,
+        "dag_id": dag_id,
+        "run_id": run_id,
+        "logical_date": dag_run.logical_date if dag_run else context.get("logical_date"),
+        "run_type": dag_run.run_type if dag_run else None,
+        "start_time": start_time,
+        "end_time": end_time,
+        "duration": duration,
+    }
+
+
+def _record_task_lineage(
+    dag_id: str,
+    task_id: str,
+    run_id: Optional[str],
+    records_written: Optional[int] = None,
+    records_rejected: Optional[int] = None,
+) -> None:
     """Record registered table lineage for a completed task with committed rows."""
-    entries = LINEAGE_REGISTRY.get(task_id)
-    if not entries and "." in task_id:
-        entries = LINEAGE_REGISTRY.get(task_id.split(".")[-1])
+    entries = _lookup_by_task_id(LINEAGE_REGISTRY, task_id)
     if not entries:
         return
 
-    conn = _get_db_connection()
-    if not conn:
-        return
-
     try:
-        with conn:
-            with conn.cursor() as cur:
-                for src_name, src_layer, tgt_name, tgt_layer, transform in entries:
-                    if tgt_name.endswith("_reject") and records_rejected == 0:
-                        continue
-                    if not tgt_name.endswith("_reject") and records_written == 0:
-                        continue
-                    cur.execute(
-                        """
-                        INSERT INTO data_lineage (
-                            run_id, dag_id, task_id, source_name, source_layer,
-                            target_name, target_layer, transformation_name
-                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
-                        ON CONFLICT (dag_id, task_id, run_id, source_name, target_name) DO NOTHING;
-                        """,
-                        (run_id, dag_id, task_id, src_name, src_layer, tgt_name, tgt_layer, transform),
-                    )
+        with _db_cursor() as cur:
+            if cur is None:
+                return
+            for src_name, src_layer, tgt_name, tgt_layer, transform in entries:
+                is_reject = tgt_name.endswith("_reject")
+                if is_reject and records_rejected == 0:
+                    continue
+                if not is_reject and records_written == 0:
+                    continue
+                cur.execute(
+                    """
+                    INSERT INTO data_lineage (
+                        run_id, dag_id, task_id, source_name, source_layer,
+                        target_name, target_layer, transformation_name
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (dag_id, task_id, run_id, source_name, target_name) DO NOTHING;
+                    """,
+                    (run_id, dag_id, task_id, src_name, src_layer, tgt_name, tgt_layer, transform),
+                )
     except Exception as exc:
-        logger.warning(f"Failed to record data lineage for {task_id}: {exc}")
-    finally:
-        conn.close()
+        logger.warning("Failed to record data lineage for %s: %s", task_id, exc)
 
-
-# =============================================================================
-# ALERTING & NOTIFICATION DISPATCHER
-# =============================================================================
 
 def _sanitize_message(message: str) -> str:
     """Redact sensitive credentials, tokens, or passwords from alert texts."""
-    clean = re.sub(r'(token|password|secret|access_key|api_key)[=:]\s*["\']?[^"\'\s&]+["\']?', r'\1=***', message, flags=re.IGNORECASE)
-    clean = re.sub(r'bot\d+:[A-Za-z0-9_-]+', 'bot***:***', clean)
-    return clean
+    clean = re.sub(
+        r'(token|password|secret|access_key|api_key)[=:]\s*["\']?[^"\'\s&]+["\']?',
+        r"\1=***",
+        message,
+        flags=re.IGNORECASE,
+    )
+    return re.sub(r"bot\d+:[A-Za-z0-9_-]+", "bot***:***", clean)
 
 
-def send_alert(
+def _post_json(url: str, payload: dict[str, Any], timeout: int = 5) -> int:
+    """Send a JSON HTTP POST request and return the HTTP status code."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return getattr(resp, "status", 200)
+
+
+def _send_alert(
     message: str,
     level: str = "INFO",
     dag_id: Optional[str] = None,
@@ -420,159 +310,104 @@ def send_alert(
     dataset_name: Optional[str] = None,
     alert_type: Optional[str] = None,
 ) -> None:
-    """
-    Dispatch alert notification to Telegram Bot or Webhook and log into alert_event table.
-    Ensures that database logging failures never break the pipeline or hide original errors.
-    """
-    logger.info(f"[MONITORING ALERT - {level}]\n{message}")
+    """Dispatch alert notification to Telegram Bot or Webhook and log into alert_event table."""
     sanitized_message = _sanitize_message(message)
+    logger.log(getattr(logging, level, logging.INFO), "%s", sanitized_message)
 
-    if not alert_type:
-        if "SLA" in sanitized_message:
-            alert_type = "SLA_MISSED"
-        elif "ANOMALY" in sanitized_message:
-            alert_type = "DURATION_ANOMALY"
-        elif "DAG FAILED" in sanitized_message:
-            alert_type = "DAG_FAILURE"
-        elif level == "ERROR":
-            alert_type = "TASK_FAILURE"
-        elif level == "WARNING":
-            alert_type = "TASK_RETRY"
-        else:
-            alert_type = "GENERAL_ALERT"
+    resolved_type = alert_type or {
+        "ERROR": "TASK_FAILURE",
+        "WARNING": "TASK_RETRY",
+    }.get(level, "GENERAL_ALERT")
 
-    # 1. Record alert in PostgreSQL alert_event table
     alert_id = None
-    conn = _get_db_connection()
-    if conn:
-        try:
-            with conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        INSERT INTO alert_event (
-                            dag_id, task_id, run_id, dataset_name, alert_type,
-                            severity, status, message, notification_status
-                        ) VALUES (%s, %s, %s, %s, %s, %s, 'OPEN', %s, 'PENDING')
-                        RETURNING alert_id;
-                        """,
-                        (dag_id, task_id, run_id, dataset_name, alert_type, level, sanitized_message),
-                    )
-                    row = cur.fetchone()
-                    if row:
-                        alert_id = row[0]
-        except Exception as exc:
-            logger.warning(f"Could not persist alert event to database: {exc}")
-        finally:
-            conn.close()
+    try:
+        with _db_cursor() as cur:
+            if cur is not None:
+                cur.execute(
+                    """
+                    INSERT INTO alert_event (
+                        dag_id, task_id, run_id, dataset_name, alert_type,
+                        severity, status, message, notification_status
+                    ) VALUES (%s, %s, %s, %s, %s, %s, 'OPEN', %s, 'PENDING')
+                    RETURNING alert_id;
+                    """,
+                    (dag_id, task_id, run_id, dataset_name, resolved_type, level, sanitized_message),
+                )
+                row = cur.fetchone()
+                if row:
+                    alert_id = row[0]
+    except Exception as exc:
+        logger.warning("Could not persist alert event to database: %s", exc)
 
     bot_token = os.environ.get("TELEGRAM_BOT_TOKEN")
     chat_id = os.environ.get("TELEGRAM_CHAT_ID")
     webhook_url = os.environ.get("ALERT_WEBHOOK_URL")
 
-    notification_status = "NOT_CONFIGURED"
-    notification_error = None
-
-    # 2. Dispatch via Telegram Bot if configured
+    channels: list[tuple[str, str, dict[str, Any]]] = []
     if bot_token and chat_id:
-        url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-        payload = {
-            "chat_id": chat_id,
-            "text": sanitized_message,
-            "parse_mode": "HTML",
-        }
-        try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5) as resp:
-                if resp.status == 200:
-                    notification_status = "SENT"
-                    logger.debug("Telegram alert sent successfully.")
-        except Exception as exc:
-            notification_status = "FAILED"
-            notification_error = str(exc)
-            logger.warning(f"Failed to dispatch Telegram alert: {exc}")
-
-    # 3. Dispatch via Generic Webhook if configured
+        channels.append((
+            "Telegram",
+            f"https://api.telegram.org/bot{bot_token}/sendMessage",
+            {"chat_id": chat_id, "text": sanitized_message},
+        ))
     if webhook_url:
-        payload = {"text": sanitized_message}
-        try:
-            req = urllib.request.Request(
-                webhook_url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=5):
-                notification_status = "SENT"
-                logger.debug("Webhook alert sent successfully.")
-        except Exception as exc:
-            notification_status = "FAILED"
-            notification_error = (
-                f"{notification_error}; Webhook error: {exc}"
-                if notification_error
-                else str(exc)
-            )
-            logger.warning(f"Failed to dispatch webhook alert: {exc}")
+        channels.append(("Webhook", webhook_url, {"text": sanitized_message}))
 
-    # 4. Update alert notification status in alert_event
-    if alert_id:
-        conn = _get_db_connection()
-        if conn:
+    if not channels:
+        notification_status = "NOT_CONFIGURED"
+        notification_error = None
+    else:
+        errors: list[str] = []
+        sent_any = False
+        for channel_name, url, payload in channels:
             try:
-                with conn:
-                    with conn.cursor() as cur:
-                        cur.execute(
-                            """
-                            UPDATE alert_event
-                            SET notification_status = %s, notification_error = %s
-                            WHERE alert_id = %s;
-                            """,
-                            (notification_status, notification_error, alert_id),
-                        )
+                if _post_json(url, payload) < 400:
+                    sent_any = True
+                    logger.debug("%s alert sent successfully.", channel_name)
             except Exception as exc:
-                logger.warning(f"Failed to update alert notification status: {exc}")
-            finally:
-                conn.close()
+                clean_err = _sanitize_message(str(exc))
+                errors.append(f"{channel_name}: {clean_err}")
+                logger.warning("Failed to dispatch %s alert: %s", channel_name, clean_err)
+
+        notification_error = "; ".join(errors) if errors else None
+        notification_status = "FAILED" if errors else ("SENT" if sent_any else "FAILED")
+
+    if alert_id:
+        try:
+            with _db_cursor() as cur:
+                if cur is not None:
+                    cur.execute(
+                        """
+                        UPDATE alert_event
+                        SET notification_status = %s, notification_error = %s
+                        WHERE alert_id = %s;
+                        """,
+                        (notification_status, notification_error, alert_id),
+                    )
+        except Exception as exc:
+            logger.warning("Failed to update alert notification status: %s", exc)
 
 
-# =============================================================================
-# HISTORICAL BASELINE & ANOMALY DETECTION
-# =============================================================================
-
-def get_task_baseline(task_id: str, dag_id: str, limit: int = 15) -> tuple[Optional[float], Optional[float], int]:
-    """
-    Query historical successful task durations to calculate mean and standard deviation.
-    Returns: (mean_seconds, stddev_seconds, sample_count)
-    """
-    conn = _get_db_connection()
-    if not conn:
-        return None, None, 0
-
+def _get_task_baseline(task_id: str, dag_id: str, limit: int = 15) -> tuple[Optional[float], Optional[float], int]:
+    """Query historical successful task durations to calculate mean and standard deviation."""
     durations: list[float] = []
     try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT duration_seconds
-                    FROM pipeline_task_audit
-                    WHERE task_id = %s AND dag_id = %s AND state = 'SUCCESS' AND is_anomaly = FALSE
-                    ORDER BY start_time DESC
-                    LIMIT %s;
-                    """,
-                    (task_id, dag_id, limit),
-                )
-                rows = cur.fetchall()
-                durations = [r[0] for r in rows if r[0] is not None and r[0] > 0]
+        with _db_cursor() as cur:
+            if cur is None:
+                return None, None, 0
+            cur.execute(
+                """
+                SELECT duration_seconds
+                FROM pipeline_task_audit
+                WHERE task_id = %s AND dag_id = %s AND state = 'SUCCESS' AND is_anomaly = FALSE
+                ORDER BY start_time DESC
+                LIMIT %s;
+                """,
+                (task_id, dag_id, limit),
+            )
+            durations = [r[0] for r in cur.fetchall() if r[0] is not None and r[0] > 0]
     except Exception as exc:
-        logger.warning(f"Failed to query baseline for {task_id}: {exc}")
-    finally:
-        conn.close()
+        logger.warning("Failed to query baseline for %s: %s", task_id, exc)
 
     count = len(durations)
     if count == 0:
@@ -583,24 +418,18 @@ def get_task_baseline(task_id: str, dag_id: str, limit: int = 15) -> tuple[Optio
         return mean_sec, 0.0, 1
 
     variance = sum((x - mean_sec) ** 2 for x in durations) / (count - 1)
-    std_sec = math.sqrt(variance)
-    return mean_sec, std_sec, count
+    return mean_sec, math.sqrt(variance), count
 
 
-def check_duration_anomaly(task_id: str, dag_id: str, duration_seconds: float) -> tuple[bool, Optional[str], Optional[float]]:
-    """
-    Evaluate if task execution duration is abnormal using Dynamic Thresholding & Z-Score.
-    Returns: (is_anomaly, reason_description, baseline_mean_seconds)
-    """
-    mean_sec, std_sec, count = get_task_baseline(task_id, dag_id)
-
-    # Need at least 3 historical runs to form a reliable baseline
+def _check_duration_anomaly(
+    task_id: str, dag_id: str, duration_seconds: float
+) -> tuple[bool, Optional[str], Optional[float]]:
+    """Evaluate if task execution duration is abnormal using Dynamic Thresholding & Z-Score."""
+    mean_sec, std_sec, count = _get_task_baseline(task_id, dag_id)
     if mean_sec is None or count < 3:
         return False, None, mean_sec
 
-    # Anomaly Rule: Duration > max(mean + 2.5 * stddev, 2.0 * mean, 60s)
     threshold = max(mean_sec + 2.5 * (std_sec or 0.0), 2.0 * mean_sec, 60.0)
-
     if duration_seconds > threshold:
         spike_pct = ((duration_seconds / mean_sec) - 1.0) * 100.0
         reason = (
@@ -612,11 +441,16 @@ def check_duration_anomaly(task_id: str, dag_id: str, duration_seconds: float) -
     return False, None, mean_sec
 
 
-# =============================================================================
-# AUDIT RECORDING FUNCTIONS
-# =============================================================================
+_TASK_AUDIT_KEYS = (
+    "dag_id", "task_id", "run_id", "logical_date",
+    "try_number", "dataset_name", "mode", "start_date", "end_date",
+)
+_DAG_AUDIT_KEYS = (
+    "dag_id", "run_id", "logical_date", "run_type", "start_time", "end_time",
+)
 
-def record_task_audit(
+
+def _record_task_audit(
     dag_id: str,
     task_id: str,
     run_id: str,
@@ -638,91 +472,58 @@ def record_task_audit(
     start_date: Optional[Any] = None,
     end_date: Optional[Any] = None,
 ) -> None:
-    """
-    Insert or update task execution record into pipeline_task_audit table.
-    Uses UPSERT on (dag_id, task_id, run_id, try_number) to avoid duplicate records
-    and preserve data metrics recorded by the processing tasks.
-    """
-    conn = _get_db_connection()
-    if not conn:
-        return
-
-    mode = _clean_param_val(mode)
-    start_date = _clean_param_val(start_date)
-    end_date = _clean_param_val(end_date)
-    dataset_name = _clean_param_val(dataset_name)
-
-    # Sanitize datetime parameters against invalid/mock types
-    logical_date = logical_date if isinstance(logical_date, (datetime, date)) else None
-    start_time = start_time if isinstance(start_time, (datetime, date)) else None
-    end_time = end_time if isinstance(end_time, (datetime, date)) else None
-    duration_seconds = float(duration_seconds) if duration_seconds is not None and not isinstance(duration_seconds, bool) and isinstance(duration_seconds, (int, float)) else None
-    baseline_avg_seconds = float(baseline_avg_seconds) if baseline_avg_seconds is not None and not isinstance(baseline_avg_seconds, bool) and isinstance(baseline_avg_seconds, (int, float)) else None
+    """Insert or update task execution record into pipeline_task_audit table."""
+    params = (
+        dag_id, task_id, run_id,
+        logical_date if isinstance(logical_date, (datetime, date)) else None,
+        start_time if isinstance(start_time, (datetime, date)) else None,
+        end_time if isinstance(end_time, (datetime, date)) else None,
+        _to_float(duration_seconds), _to_float(baseline_avg_seconds),
+        state, try_number, is_anomaly, anomaly_reason, error_message,
+        _clean_param_val(dataset_name), records_read, records_written, records_rejected,
+        _clean_param_val(mode), _clean_param_val(start_date), _clean_param_val(end_date),
+    )
 
     try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO pipeline_task_audit (
-                        dag_id, task_id, run_id, logical_date, start_time, end_time,
-                        duration_seconds, baseline_avg_seconds, state, try_number,
-                        is_anomaly, anomaly_reason, error_message, dataset_name,
-                        records_read, records_written, records_rejected, mode, start_date, end_date
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s,
-                        %s, %s, %s, %s,
-                        %s, %s, %s, %s,
-                        %s, %s, %s, %s, %s, %s
-                    )
-                    ON CONFLICT (dag_id, task_id, run_id, try_number) DO UPDATE SET
-                        logical_date = COALESCE(pipeline_task_audit.logical_date, EXCLUDED.logical_date),
-                        start_time = COALESCE(pipeline_task_audit.start_time, EXCLUDED.start_time),
-                        end_time = COALESCE(EXCLUDED.end_time, pipeline_task_audit.end_time),
-                        duration_seconds = COALESCE(EXCLUDED.duration_seconds, pipeline_task_audit.duration_seconds),
-                        baseline_avg_seconds = COALESCE(EXCLUDED.baseline_avg_seconds, pipeline_task_audit.baseline_avg_seconds),
-                        state = EXCLUDED.state,
-                        is_anomaly = CASE WHEN EXCLUDED.is_anomaly IS TRUE THEN TRUE ELSE pipeline_task_audit.is_anomaly END,
-                        anomaly_reason = COALESCE(EXCLUDED.anomaly_reason, pipeline_task_audit.anomaly_reason),
-                        error_message = COALESCE(EXCLUDED.error_message, pipeline_task_audit.error_message),
-                        dataset_name = COALESCE(EXCLUDED.dataset_name, pipeline_task_audit.dataset_name),
-                        records_read = COALESCE(EXCLUDED.records_read, pipeline_task_audit.records_read),
-                        records_written = COALESCE(EXCLUDED.records_written, pipeline_task_audit.records_written),
-                        records_rejected = COALESCE(EXCLUDED.records_rejected, pipeline_task_audit.records_rejected),
-                        mode = COALESCE(EXCLUDED.mode, pipeline_task_audit.mode),
-                        start_date = COALESCE(EXCLUDED.start_date, pipeline_task_audit.start_date),
-                        end_date = COALESCE(EXCLUDED.end_date, pipeline_task_audit.end_date);
-                    """,
-                    (
-                        dag_id,
-                        task_id,
-                        run_id,
-                        logical_date,
-                        start_time,
-                        end_time,
-                        duration_seconds,
-                        baseline_avg_seconds,
-                        state,
-                        try_number,
-                        is_anomaly,
-                        anomaly_reason,
-                        error_message,
-                        dataset_name,
-                        records_read,
-                        records_written,
-                        records_rejected,
-                        mode,
-                        start_date,
-                        end_date,
-                    ),
+        with _db_cursor() as cur:
+            if cur is None:
+                return
+            cur.execute(
+                """
+                INSERT INTO pipeline_task_audit (
+                    dag_id, task_id, run_id, logical_date, start_time, end_time,
+                    duration_seconds, baseline_avg_seconds, state, try_number,
+                    is_anomaly, anomaly_reason, error_message, dataset_name,
+                    records_read, records_written, records_rejected, mode, start_date, end_date
+                ) VALUES (
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                    %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
                 )
+                ON CONFLICT (dag_id, task_id, run_id, try_number) DO UPDATE SET
+                    logical_date = COALESCE(pipeline_task_audit.logical_date, EXCLUDED.logical_date),
+                    start_time = COALESCE(pipeline_task_audit.start_time, EXCLUDED.start_time),
+                    end_time = COALESCE(EXCLUDED.end_time, pipeline_task_audit.end_time),
+                    duration_seconds = COALESCE(EXCLUDED.duration_seconds, pipeline_task_audit.duration_seconds),
+                    baseline_avg_seconds = COALESCE(EXCLUDED.baseline_avg_seconds, pipeline_task_audit.baseline_avg_seconds),
+                    state = EXCLUDED.state,
+                    is_anomaly = CASE WHEN EXCLUDED.is_anomaly IS TRUE THEN TRUE ELSE pipeline_task_audit.is_anomaly END,
+                    anomaly_reason = COALESCE(EXCLUDED.anomaly_reason, pipeline_task_audit.anomaly_reason),
+                    error_message = COALESCE(EXCLUDED.error_message, pipeline_task_audit.error_message),
+                    dataset_name = COALESCE(EXCLUDED.dataset_name, pipeline_task_audit.dataset_name),
+                    records_read = COALESCE(EXCLUDED.records_read, pipeline_task_audit.records_read),
+                    records_written = COALESCE(EXCLUDED.records_written, pipeline_task_audit.records_written),
+                    records_rejected = COALESCE(EXCLUDED.records_rejected, pipeline_task_audit.records_rejected),
+                    mode = COALESCE(EXCLUDED.mode, pipeline_task_audit.mode),
+                    start_date = COALESCE(EXCLUDED.start_date, pipeline_task_audit.start_date),
+                    end_date = COALESCE(EXCLUDED.end_date, pipeline_task_audit.end_date);
+                """,
+                params,
+            )
     except Exception as exc:
-        logger.warning(f"Failed to record task audit for {task_id}: {exc}")
-    finally:
-        conn.close()
+        logger.warning("Failed to record task audit for %s: %s", task_id, exc)
 
 
-def record_dag_audit(
+def _record_dag_audit(
     dag_id: str,
     run_id: str,
     state: str,
@@ -734,375 +535,166 @@ def record_dag_audit(
     error_message: Optional[str] = None,
 ) -> None:
     """Insert or update DAG Run lifecycle record in pipeline_dag_audit table."""
-    conn = _get_db_connection()
-    if not conn:
-        return
-
     try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    INSERT INTO pipeline_dag_audit (
-                        dag_id, run_id, logical_date, run_type, start_time, end_time,
-                        duration_seconds, state, error_message
-                    ) VALUES (
-                        %s, %s, %s, %s, %s, %s, %s, %s, %s
-                    )
-                    ON CONFLICT (dag_id, run_id) DO UPDATE SET
-                        logical_date = COALESCE(pipeline_dag_audit.logical_date, EXCLUDED.logical_date),
-                        run_type = COALESCE(pipeline_dag_audit.run_type, EXCLUDED.run_type),
-                        start_time = COALESCE(pipeline_dag_audit.start_time, EXCLUDED.start_time),
-                        end_time = COALESCE(EXCLUDED.end_time, pipeline_dag_audit.end_time),
-                        duration_seconds = COALESCE(EXCLUDED.duration_seconds, pipeline_dag_audit.duration_seconds),
-                        state = EXCLUDED.state,
-                        error_message = COALESCE(EXCLUDED.error_message, pipeline_dag_audit.error_message);
-                    """,
-                    (
-                        dag_id,
-                        run_id,
-                        logical_date,
-                        run_type,
-                        start_time,
-                        end_time,
-                        duration_seconds,
-                        state,
-                        error_message,
-                    ),
-                )
+        with _db_cursor() as cur:
+            if cur is None:
+                return
+            cur.execute(
+                """
+                INSERT INTO pipeline_dag_audit (
+                    dag_id, run_id, logical_date, run_type, start_time, end_time,
+                    duration_seconds, state, error_message
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (dag_id, run_id) DO UPDATE SET
+                    logical_date = COALESCE(pipeline_dag_audit.logical_date, EXCLUDED.logical_date),
+                    run_type = COALESCE(pipeline_dag_audit.run_type, EXCLUDED.run_type),
+                    start_time = COALESCE(pipeline_dag_audit.start_time, EXCLUDED.start_time),
+                    end_time = COALESCE(EXCLUDED.end_time, pipeline_dag_audit.end_time),
+                    duration_seconds = COALESCE(EXCLUDED.duration_seconds, pipeline_dag_audit.duration_seconds),
+                    state = EXCLUDED.state,
+                    error_message = COALESCE(EXCLUDED.error_message, pipeline_dag_audit.error_message);
+                """,
+                (dag_id, run_id, logical_date, run_type, start_time, end_time, duration_seconds, state, error_message),
+            )
     except Exception as exc:
-        logger.warning(f"Failed to record DAG audit for {dag_id} / {run_id}: {exc}")
-    finally:
-        conn.close()
+        logger.warning("Failed to record DAG audit for %s / %s: %s", dag_id, run_id, exc)
 
-
-# =============================================================================
-# AIRFLOW CALLBACK HANDLERS
-# =============================================================================
 
 def record_task_start_audit(context: dict[str, Any]) -> None:
-    """Callback triggered on task execution start (on_execute_callback).
-    Creates initial audit record in pipeline_task_audit with state='RUNNING'.
-    """
-    ti = context.get("task_instance")
-    task = context.get("task")
-    dag = context.get("dag")
-
-    dag_id = dag.dag_id if dag else (ti.dag_id if ti else "unknown_dag")
-    task_id = ti.task_id if ti else "unknown_task"
-    run_id = context.get("run_id") or (ti.run_id if ti else "unknown_run")
-    try_number = ti.try_number if ti else 1
-    start_time = ti.start_date if (ti and ti.start_date) else datetime.now(timezone.utc)
-
-    params = context.get("params") or {}
-    mode = _clean_param_val(params.get("run_mode")) or "incremental"
-    start_date = _clean_param_val(params.get("start_date"))
-    end_date = _clean_param_val(params.get("end_date"))
-
-    logical_dt = context.get("logical_date") or context.get("execution_date")
-    if start_date is None and logical_dt is not None:
-        start_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-    if end_date is None and logical_dt is not None:
-        end_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-
-    dataset_name = TASK_DATASET_MAP.get(task_id)
-    if not dataset_name and "." in task_id:
-        dataset_name = TASK_DATASET_MAP.get(task_id.split(".")[-1])
-
-    try:
-        record_task_audit(
-            dag_id=dag_id,
-            task_id=task_id,
-            run_id=run_id,
-            state="RUNNING",
-            logical_date=logical_dt,
-            start_time=start_time,
-            end_time=None,
-            duration_seconds=None,
-            try_number=try_number,
-            dataset_name=dataset_name,
-            mode=mode,
-            start_date=start_date,
-            end_date=end_date,
-        )
-    except Exception as exc:
-        logger.warning(f"Failed to record task start audit for {task_id}: {exc}")
-
-
-def check_audit_reconciliation(limit: int = 100) -> list[dict[str, Any]]:
-    """Query v_incomplete_task_audits to detect tasks missing metrics, stuck in RUNNING, or missing error info."""
-    conn = _get_db_connection()
-    if not conn:
-        return []
-    records = []
-    try:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(
-                    """
-                    SELECT audit_id, dag_id, task_id, run_id, try_number, state, audit_status, records_read, records_written
-                    FROM v_incomplete_task_audits
-                    WHERE audit_status IN ('MISSING_METRICS', 'STALE_RUNNING', 'FAILED_PRE_EXECUTION')
-                    ORDER BY audit_id DESC
-                    LIMIT %s;
-                    """,
-                    (limit,),
-                )
-                rows = cur.fetchall()
-                for r in rows:
-                    records.append({
-                        "audit_id": r[0],
-                        "dag_id": r[1],
-                        "task_id": r[2],
-                        "run_id": r[3],
-                        "try_number": r[4],
-                        "state": r[5],
-                        "audit_status": r[6],
-                        "records_read": r[7],
-                        "records_written": r[8],
-                    })
-    except Exception as exc:
-        logger.warning(f"Failed to query audit reconciliation view: {exc}")
-    finally:
-        conn.close()
-    return records
+    """Callback triggered on task execution start (on_execute_callback)."""
+    ctx = _extract_task_context(context, default_mode="incremental")
+    ti = ctx["ti"]
+    _record_task_audit(
+        **{k: ctx[k] for k in _TASK_AUDIT_KEYS},
+        state="RUNNING",
+        start_time=ti.start_date if (ti and ti.start_date) else datetime.now(timezone.utc),
+        end_time=None,
+        duration_seconds=None,
+    )
 
 
 def alert_task_failure(context: dict[str, Any]) -> None:
     """Callback triggered when a task fails."""
-    ti = context.get("task_instance")
-    task = context.get("task")
-    dag = context.get("dag")
-
-    dag_id = dag.dag_id if dag else "unknown_dag"
-    task_id = ti.task_id if ti else "unknown_task"
-    run_id = context.get("run_id", "unknown_run")
-    try_number = ti.try_number if ti else 1
+    ctx = _extract_task_context(context)
+    ti, task = ctx["ti"], ctx["task"]
     max_tries = task.retries if task else 2
-    start_time = ti.start_date if ti else None
-    end_time = ti.end_date if ti else datetime.now(timezone.utc)
     duration_sec = ti.duration if ti and ti.duration else None
-
-    params = context.get("params") or {}
-    mode = _clean_param_val(params.get("run_mode"))
-    start_date = _clean_param_val(params.get("start_date"))
-    end_date = _clean_param_val(params.get("end_date"))
-
-    logical_dt = context.get("logical_date") or context.get("execution_date")
-    if start_date is None and logical_dt is not None:
-        start_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-    if end_date is None and logical_dt is not None:
-        end_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-
-    dataset_name = TASK_DATASET_MAP.get(task_id)
-    if not dataset_name and "." in task_id:
-        dataset_name = TASK_DATASET_MAP.get(task_id.split(".")[-1])
-
     exception = context.get("exception")
     error_summary = str(exception)[:400] if exception else "Task failed with unhandled exception"
     log_url = ti.log_url if ti else "N/A"
 
-    # Record in audit DB
-    record_task_audit(
-        dag_id=dag_id,
-        task_id=task_id,
-        run_id=run_id,
+    _record_task_audit(
+        **{k: ctx[k] for k in _TASK_AUDIT_KEYS},
         state="FAILED",
-        logical_date=context.get("logical_date") or context.get("execution_date"),
-        start_time=start_time,
-        end_time=end_time,
+        start_time=ti.start_date if ti else None,
+        end_time=ti.end_date if ti else datetime.now(timezone.utc),
         duration_seconds=duration_sec,
-        try_number=try_number,
         is_anomaly=False,
         error_message=error_summary,
-        dataset_name=dataset_name,
-        mode=mode,
-        start_date=start_date,
-        end_date=end_date,
     )
 
     alert_msg = (
-        f"🚨 <b>[LAKEHOUSE ALERT] Task Failed!</b>\n"
-        f"• <b>DAG:</b> <code>{dag_id}</code>\n"
-        f"• <b>Task:</b> <code>{task_id}</code>\n"
-        f"• <b>Lần thử:</b> {try_number}/{max_tries}\n"
-        + (f"• <b>Thời gian:</b> {duration_sec:.1f}s\n" if duration_sec else "")
-        + f"• <b>Lỗi:</b> <i>{error_summary}</i>\n"
-        f"• <b>Log:</b> <a href=\"{log_url}\">Xem chi tiết trên Airflow</a>"
+        f"Task thất bại: {ctx['task_id']}\n"
+        f"DAG: {ctx['dag_id']}\n"
+        f"Lần thử: {ctx['try_number']}/{max_tries}\n"
+        + (f"Thời gian chạy: {duration_sec:.1f} giây\n" if duration_sec is not None else "")
+        + f"Nguyên nhân: {error_summary}\n"
+        f"Log Airflow: {log_url}"
     )
-    send_alert(
-        alert_msg,
-        level="ERROR",
-        dag_id=dag_id,
-        task_id=task_id,
-        run_id=run_id,
-        alert_type="TASK_FAILURE",
+    _send_alert(
+        alert_msg, level="ERROR", dag_id=ctx["dag_id"], task_id=ctx["task_id"],
+        run_id=ctx["run_id"], dataset_name=ctx["dataset_name"], alert_type="TASK_FAILURE",
     )
 
 
 def alert_task_retry(context: dict[str, Any]) -> None:
     """Callback triggered when a task is scheduled for retry."""
-    ti = context.get("task_instance")
-    task = context.get("task")
-    dag = context.get("dag")
-
-    dag_id = dag.dag_id if dag else "unknown_dag"
-    task_id = ti.task_id if ti else "unknown_task"
-    run_id = context.get("run_id", "unknown_run")
-    try_number = ti.try_number if ti else 1
+    ctx = _extract_task_context(context)
+    ti, task = ctx["ti"], ctx["task"]
     max_tries = task.retries if task else 2
     exception = context.get("exception")
     error_summary = str(exception)[:200] if exception else "Retry triggered"
 
-    params = context.get("params") or {}
-    mode = _clean_param_val(params.get("run_mode"))
-    start_date = _clean_param_val(params.get("start_date"))
-    end_date = _clean_param_val(params.get("end_date"))
-
-    logical_dt = context.get("logical_date") or context.get("execution_date")
-    if start_date is None and logical_dt is not None:
-        start_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-    if end_date is None and logical_dt is not None:
-        end_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-
-    dataset_name = TASK_DATASET_MAP.get(task_id)
-    if not dataset_name and "." in task_id:
-        dataset_name = TASK_DATASET_MAP.get(task_id.split(".")[-1])
-
-    record_task_audit(
-        dag_id=dag_id,
-        task_id=task_id,
-        run_id=run_id,
+    _record_task_audit(
+        **{k: ctx[k] for k in _TASK_AUDIT_KEYS},
         state="UP_FOR_RETRY",
-        logical_date=context.get("logical_date") or context.get("execution_date"),
         start_time=ti.start_date if ti else None,
         end_time=ti.end_date if ti else None,
         duration_seconds=ti.duration if ti else None,
-        try_number=try_number,
         error_message=error_summary,
-        dataset_name=dataset_name,
-        mode=mode,
-        start_date=start_date,
-        end_date=end_date,
     )
 
     alert_msg = (
-        f"⚠️ <b>[LAKEHOUSE RETRY] Task đang thử lại...</b>\n"
-        f"• <b>DAG:</b> <code>{dag_id}</code>\n"
-        f"• <b>Task:</b> <code>{task_id}</code>\n"
-        f"• <b>Lần thử:</b> {try_number}/{max_tries}\n"
-        f"• <b>Lý do:</b> <i>{error_summary}</i>"
+        f"Task sẽ được thử lại: {ctx['task_id']}\n"
+        f"DAG: {ctx['dag_id']}\n"
+        f"Lần thử: {ctx['try_number']}/{max_tries}\n"
+        f"Nguyên nhân: {error_summary}"
     )
-    send_alert(
-        alert_msg,
-        level="WARNING",
-        dag_id=dag_id,
-        task_id=task_id,
-        run_id=run_id,
-        alert_type="TASK_RETRY",
+    _send_alert(
+        alert_msg, level="WARNING", dag_id=ctx["dag_id"], task_id=ctx["task_id"],
+        run_id=ctx["run_id"], dataset_name=ctx["dataset_name"], alert_type="TASK_RETRY",
     )
 
 
 def check_duration_anomaly_and_audit(context: dict[str, Any]) -> None:
     """Callback triggered on successful task execution to audit, trace lineage, and detect duration anomalies."""
-    ti = context.get("task_instance")
-    dag = context.get("dag")
-
-    dag_id = dag.dag_id if dag else "unknown_dag"
-    task_id = ti.task_id if ti else "unknown_task"
-    run_id = context.get("run_id", "unknown_run")
+    ctx = _extract_task_context(context)
+    ti = ctx["ti"]
+    dag_id, task_id, run_id, try_number = ctx["dag_id"], ctx["task_id"], ctx["run_id"], ctx["try_number"]
     duration_sec = ti.duration if ti and ti.duration else 0.0
 
-    params = context.get("params") or {}
-    mode = _clean_param_val(params.get("run_mode"))
-    start_date = _clean_param_val(params.get("start_date"))
-    end_date = _clean_param_val(params.get("end_date"))
-
-    logical_dt = context.get("logical_date") or context.get("execution_date")
-    if start_date is None and logical_dt is not None:
-        start_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-    if end_date is None and logical_dt is not None:
-        end_date = logical_dt.date() if hasattr(logical_dt, "date") else logical_dt
-
-    dataset_name = TASK_DATASET_MAP.get(task_id)
-    if not dataset_name and "." in task_id:
-        dataset_name = TASK_DATASET_MAP.get(task_id.split(".")[-1])
-
-    # Airflow owns the final task state. Spark metrics only signal NO_DATA and
-    # identify which registered lineage targets actually received rows.
-    nsmo_tasks = {
-        "bronze_ingestion.ingest_nsmo_power",
-        "silver_processing.silver_power_hourly",
-        "gold_processing.gold_generation_power_hourly",
-        "silver_processing.silver_load",
-        "gold_processing.gold_load_hourly",
-    }
     app_state = None
     records_written = records_rejected = None
-    if task_id in nsmo_tasks:
-        conn = _get_db_connection()
-        if conn:
-            try:
-                with conn:
-                    with conn.cursor() as cur:
-                        cur.execute("SELECT state, records_written, records_rejected FROM pipeline_task_audit WHERE dag_id=%s AND task_id=%s "
-                                    "AND run_id=%s AND try_number=%s",
-                                    (dag_id, task_id, run_id, ti.try_number if ti else 1))
-                        row = cur.fetchone()
-                        if row:
-                            app_state, records_written, records_rejected = row
-            finally:
-                conn.close()
+    if task_id in NSMO_TASKS:
+        try:
+            with _db_cursor() as cur:
+                if cur is not None:
+                    cur.execute(
+                        "SELECT state, records_written, records_rejected FROM pipeline_task_audit "
+                        "WHERE dag_id = %s AND task_id = %s AND run_id = %s AND try_number = %s;",
+                        (dag_id, task_id, run_id, try_number),
+                    )
+                    row = cur.fetchone()
+                    if row:
+                        app_state, records_written, records_rejected = row
+        except Exception as exc:
+            logger.warning("Failed to read NSMO task metrics for %s: %s", task_id, exc)
 
-    # Check for duration anomaly
-    is_anomaly, reason, baseline_mean = check_duration_anomaly(task_id, dag_id, duration_sec)
+    is_anomaly, reason, baseline_mean = _check_duration_anomaly(task_id, dag_id, duration_sec)
 
-    record_task_audit(
-        dag_id=dag_id,
-        task_id=task_id,
-        run_id=run_id,
+    _record_task_audit(
+        **{k: ctx[k] for k in _TASK_AUDIT_KEYS},
         state="NO_DATA" if app_state == "NO_DATA" else "SUCCESS",
-        logical_date=context.get("logical_date") or context.get("execution_date"),
         start_time=ti.start_date if ti else None,
         end_time=ti.end_date if ti else None,
         duration_seconds=duration_sec,
         baseline_avg_seconds=baseline_mean,
-        try_number=ti.try_number if ti else 1,
         is_anomaly=is_anomaly,
         anomaly_reason=reason,
-        dataset_name=dataset_name,
-        mode=mode,
-        start_date=start_date,
-        end_date=end_date,
     )
 
-    # Record data lineage for table-level transformation
-    if task_id in nsmo_tasks:
+    if task_id in NSMO_TASKS:
         if records_written is not None or records_rejected is not None:
-            record_task_lineage(dag_id=dag_id, task_id=task_id, run_id=run_id,
-                                records_written=records_written,
-                                records_rejected=records_rejected)
+            _record_task_lineage(
+                dag_id=dag_id, task_id=task_id, run_id=run_id,
+                records_written=records_written, records_rejected=records_rejected,
+            )
     else:
-        record_task_lineage(dag_id=dag_id, task_id=task_id, run_id=run_id)
+        _record_task_lineage(dag_id=dag_id, task_id=task_id, run_id=run_id)
 
     if is_anomaly and baseline_mean:
         spike_pct = ((duration_sec / baseline_mean) - 1.0) * 100.0
         alert_msg = (
-            f"⚠️ <b>[LAKEHOUSE ANOMALY] Thời gian chạy tăng đột biến!</b>\n"
-            f"• <b>DAG:</b> <code>{dag_id}</code>\n"
-            f"• <b>Task:</b> <code>{task_id}</code>\n"
-            f"• <b>Thời gian chạy:</b> {duration_sec:.1f}s ({duration_sec / 60:.1f} phút)\n"
-            f"• <b>Trung bình lịch sử:</b> {baseline_mean:.1f}s ({baseline_mean / 60:.1f} phút)\n"
-            f"• <b>Độ lệch:</b> +{spike_pct:.1f}% so với thông thường\n"
-            f"• <b>Khuyến nghị:</b> Kiểm tra tải Spark Cluster hoặc số lượng bản ghi phân vùng."
+            f"Task chạy lâu hơn mức thông thường: {task_id}\n"
+            f"DAG: {dag_id}\n"
+            f"Thời gian chạy: {duration_sec:.1f} giây\n"
+            f"Trung bình lịch sử: {baseline_mean:.1f} giây\n"
+            f"Tăng: {spike_pct:.1f}%\n"
+            "Kiểm tra tải Spark và số lượng bản ghi của phân vùng."
         )
-        send_alert(
-            alert_msg,
-            level="WARNING",
-            dag_id=dag_id,
-            task_id=task_id,
-            run_id=run_id,
-            alert_type="DURATION_ANOMALY",
+        _send_alert(
+            alert_msg, level="WARNING", dag_id=dag_id, task_id=task_id,
+            run_id=run_id, dataset_name=ctx["dataset_name"], alert_type="DURATION_ANOMALY",
         )
 
 
@@ -1111,58 +703,33 @@ def alert_sla_miss(dag, task_list, blocking_task_list, slas, blocking_tis) -> No
     dag_id = dag.dag_id if dag else "unknown_dag"
     blocking_names = [t.task_id for t in blocking_task_list] if blocking_task_list else []
     alert_msg = (
-        f"⏰ <b>[LAKEHOUSE SLA MISSED] Pipeline vi phạm cam kết SLA!</b>\n"
-        f"• <b>DAG:</b> <code>{dag_id}</code>\n"
-        f"• <b>Các task gây nghẽn:</b> {', '.join(blocking_names) if blocking_names else 'Không xác định'}\n"
-        f"• <b>Hành động:</b> Cần rà soát tắc nghẽn tài nguyên trên hệ thống."
+        f"DAG trễ SLA: {dag_id}\n"
+        f"Task đang chặn: {', '.join(blocking_names) if blocking_names else 'Không xác định'}\n"
+        "Kiểm tra các task đang chặn và tài nguyên hệ thống."
     )
-    send_alert(
-        alert_msg,
-        level="CRITICAL",
-        dag_id=dag_id,
-        alert_type="SLA_MISSED",
-    )
+    _send_alert(alert_msg, level="CRITICAL", dag_id=dag_id, alert_type="SLA_MISSED")
 
 
 def alert_dag_success(context: dict[str, Any]) -> None:
     """DAG-level callback triggered when DAG Run completes successfully."""
-    dag = context.get("dag")
-    dag_run = context.get("dag_run")
-    dag_id = dag.dag_id if dag else "unknown_dag"
-    run_id = dag_run.run_id if dag_run else context.get("run_id", "unknown_run")
-    start_time = dag_run.start_date if dag_run else None
-    end_time = dag_run.end_date or datetime.now(timezone.utc)
-    duration = (end_time - start_time).total_seconds() if (start_time and end_time) else None
-
-    record_dag_audit(
-        dag_id=dag_id,
-        run_id=run_id,
+    ctx = _extract_dag_context(context)
+    _record_dag_audit(
+        **{k: ctx[k] for k in _DAG_AUDIT_KEYS},
         state="SUCCESS",
-        logical_date=dag_run.logical_date if dag_run else context.get("logical_date"),
-        run_type=dag_run.run_type if dag_run else None,
-        start_time=start_time,
-        end_time=end_time,
-        duration_seconds=duration,
+        duration_seconds=ctx["duration"],
         error_message=None,
     )
 
 
 def alert_dag_failure(context: dict[str, Any]) -> None:
     """DAG-level callback triggered when DAG Run fails."""
-    dag = context.get("dag")
-    dag_run = context.get("dag_run")
-    dag_id = dag.dag_id if dag else "unknown_dag"
-    run_id = dag_run.run_id if dag_run else context.get("run_id", "unknown_run")
-    start_time = dag_run.start_date if dag_run else None
-    end_time = dag_run.end_date or datetime.now(timezone.utc)
-    duration = (end_time - start_time).total_seconds() if (start_time and end_time) else None
+    ctx = _extract_dag_context(context)
+    dag_run = ctx["dag_run"]
 
-    # Safely extract names of failed task instances
     failed_tasks: list[str] = []
     if dag_run:
         try:
-            tis = dag_run.get_task_instances(state="failed")
-            failed_tasks = [t.task_id for t in tis]
+            failed_tasks = [t.task_id for t in dag_run.get_task_instances(state="failed")]
         except Exception:
             pass
 
@@ -1173,29 +740,21 @@ def alert_dag_failure(context: dict[str, Any]) -> None:
         else str(reason or "DAG Run marked as failed")
     )
 
-    record_dag_audit(
-        dag_id=dag_id,
-        run_id=run_id,
+    _record_dag_audit(
+        **{k: ctx[k] for k in _DAG_AUDIT_KEYS},
         state="FAILED",
-        logical_date=dag_run.logical_date if dag_run else context.get("logical_date"),
-        run_type=dag_run.run_type if dag_run else None,
-        start_time=start_time,
-        end_time=end_time,
-        duration_seconds=duration,
+        duration_seconds=ctx["duration"],
         error_message=error_summary[:500],
     )
 
+    duration = ctx["duration"]
     alert_msg = (
-        f"🚨 <b>[LAKEHOUSE DAG FAILED] Pipeline thất bại!</b>\n"
-        f"• <b>DAG:</b> <code>{dag_id}</code>\n"
-        f"• <b>Run ID:</b> <code>{run_id}</code>\n"
-        + (f"• <b>Thời gian:</b> {duration:.1f}s\n" if duration else "")
-        + f"• <b>Lỗi:</b> <i>{error_summary}</i>"
+        f"DAG thất bại: {ctx['dag_id']}\n"
+        f"Run ID: {ctx['run_id']}\n"
+        + (f"Thời gian chạy: {duration:.1f} giây\n" if duration is not None else "")
+        + f"Nguyên nhân: {error_summary}"
     )
-    send_alert(
-        alert_msg,
-        level="ERROR",
-        dag_id=dag_id,
-        run_id=run_id,
-        alert_type="DAG_FAILURE",
+    _send_alert(
+        alert_msg, level="ERROR", dag_id=ctx["dag_id"],
+        run_id=ctx["run_id"], alert_type="DAG_FAILURE",
     )

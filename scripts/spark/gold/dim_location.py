@@ -1,7 +1,7 @@
 from pyspark.sql import DataFrame, SparkSession
 from pyspark.sql.types import FloatType, IntegerType, StringType, StructField, StructType
-from pyspark.errors import AnalysisException
 
+from gold.gold_utils import table_exists_safe
 from utils.locations import LOCATIONS
 
 
@@ -27,14 +27,7 @@ def generate_dim_location(spark: SparkSession) -> DataFrame:
         StructField("region_key", IntegerType(), False),
     ])
 
-    try:
-        has_existing = spark.catalog.tableExists("nessie.gold.dim_location")
-    except AnalysisException as exc:
-        missing_catalog = ("CATALOG_NOT_FOUND", "SCHEMA_NOT_FOUND",
-                           "REQUIRES_SINGLE_PART_NAMESPACE")
-        if not any(code in str(exc) for code in missing_catalog):
-            raise
-        has_existing = False
+    has_existing = table_exists_safe(spark, "nessie.gold.dim_location")
     existing_keys = (
         {row.province.strip().casefold(): int(row.location_key)
          for row in spark.table("nessie.gold.dim_location").select("province", "location_key").collect()}
