@@ -1,16 +1,3 @@
-"""Bo chi so MO RONG de kiem tra chinh xac hon (doc du bao da luu trong results/timexer/*/stage3_preds_*.npz).
-
-Cho tung bai toan va tung mo hinh (S4D, TimeXer, S-Mamba + 2 moc tham chieu):
-  - Do chinh xac:   MAE, RMSE, MAPE, sMAPE, WAPE, MASE, R2, he so tuong quan
-  - Thien lech:     MBE (sai so trung binh, duong = du bao CAO hon thuc te), Bias %, ty le du bao cao
-  - Sai so duoi:    MedAE, P95 sai so tuyet doi, P95 sai so %, sai so lon nhat, ty le ngay co sai so % vuot nguong
-  - So voi moc:     Theil U2 (so voi persistence), skill so voi seasonal naive 7 ngay
-  - Khoang tin cay: bootstrap theo khoi (khoi 7 cua so, 2000 lan) cho MAE va cho CHENH LECH MAE giua cac cap mo hinh
-  - Theo horizon:   MAE tung buoc du bao (horizon 7)
-  - Theo loai ngay: ngay thuong, cuoi tuan thuong, ky nghi le, ky nghi Tet
-
-Chay:  python extended_metrics.py [thu_muc_ket_qua=results/timexer] [bang_ngay=unified_daily_v2.csv] [thu_muc_ra=results/extended]
-"""
 import glob
 import json
 import os
@@ -23,7 +10,7 @@ DAILY = sys.argv[2] if len(sys.argv) > 2 else "unified_daily_v2.csv"
 OUT = sys.argv[3] if len(sys.argv) > 3 else "results/extended"
 TASKS = [("Phụ tải 1 ngày (MW)", "load_H1", 5.0), ("Phụ tải 7 ngày (MW)", "load_H7", 5.0),
          ("Thủy điện 1 ngày (MWh)", "hydro_H1", 20.0), ("Thủy điện 7 ngày (MWh)", "hydro_H7", 20.0)]
-MODELS = [("LightGBM_to_hop", "LightGBM"), ("TimeXer_to_hop", "TimeXer"), ("S4D_to_hop", "S4D"), ("S_Mamba_to_hop", "S-Mamba")]
+MODELS = [("XGBoost_to_hop", "XGBoost"), ("S4D_to_hop", "S4D"), ("S_Mamba_to_hop", "S-Mamba")]
 REFS = [("persistence", "Persistence"), ("seasonal_naive_7", "Seasonal naive 7")]
 B, BLOCK = 2000, 7
 
@@ -67,7 +54,7 @@ summary = {}
 for label, tag, thr in TASKS:
     d = f"{ROOT}/{tag}"
     z = np.load(glob.glob(f"{d}/stage3_preds_*.npz")[0])
-    zs = np.load(glob.glob(f"{ROOT}/../smamba/{tag}/stage3_preds_*.npz")[0])      # S-Mamba nam o results/smamba
+    zs = np.load(glob.glob(f"{ROOT}/../smamba/{tag}/stage3_preds_*.npz")[0])
     scale = json.load(open(glob.glob(f"{d}/stage3_*_fut.json")[0]))["mase_scale"]
     y, dates = z["true"], pd.to_datetime(z["dates"])
     n, H = y.shape
@@ -89,7 +76,6 @@ for label, tag, thr in TASKS:
             md.append(f"| {name} | " + " | ".join(num(df.loc[name, c], dec.get(c, 2)) for c in cols) + " |")
         md.append("")
 
-    # --- bootstrap theo khoi: khoang tin cay cua MAE va cua chenh lech MAE
     loss = {name: np.abs(P[name] - y).mean(axis=1) for _, name in MODELS}
     rng = np.random.default_rng(0)
     idxs = [block_idx(n, rng) for _ in range(B)]
@@ -110,7 +96,6 @@ for label, tag, thr in TASKS:
         summary[(tag, a, b)] = (diff.mean(), lo, hi)
     md.append("")
 
-    # --- MAE theo buoc du bao
     if H > 1:
         md.append("**MAE theo bước dự báo (ngày thứ h kể từ hôm nay)**\n")
         md.append("| Mô hình | " + " | ".join(f"h={h + 1}" for h in range(H)) + " |")
@@ -119,8 +104,7 @@ for label, tag, thr in TASKS:
             md.append(f"| {name} | " + " | ".join(num(np.abs(P[name][:, h] - y[:, h]).mean()) for h in range(H)) + " |")
         md.append("")
 
-    # --- theo loai ngay (ngay cua muc tieu, tinh theo tung buoc du bao)
-    tgt = pd.DataFrame({h: dates + pd.Timedelta(days=h) for h in range(H)}).values  # (n, H) ngay muc tieu
+    tgt = pd.DataFrame({h: dates + pd.Timedelta(days=h) for h in range(H)}).values
     flat_dates = pd.to_datetime(tgt.ravel())
     fl = daily.reindex(flat_dates)
     tet = fl["is_tet_break"].fillna(0).values == 1

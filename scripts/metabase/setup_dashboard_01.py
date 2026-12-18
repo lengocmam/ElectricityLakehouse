@@ -31,7 +31,7 @@ from common import (
     COMMON_TAG_DEF,
 )
 
-DASHBOARD_NAME = "01. Cân Bằng Cung - Cầu & Chuyển Dịch Năng Lượng"
+DASHBOARD_NAME = "01. Giám Sát Cân Đối Cung – Cầu Hệ Thống Điện Quốc Gia"
 DASHBOARD_DESC = (
     "Nhịp vận hành 24 giờ của hệ thống điện: phụ tải được đáp ứng bằng nguồn nào, "
     "và điện mặt trời làm thay đổi hình dạng phụ tải ròng ra sao."
@@ -41,7 +41,7 @@ TARGET_DATE_CTE = """
 WITH target AS (
     SELECT COALESCE(
         NULL [[ , CAST({{selected_date}} AS DATE) ]],
-        DATE '2026-10-10'
+        DATE '2026-11-16'
     ) AS selected_date
 )
 """.strip()
@@ -64,7 +64,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
         # NHỊP 1: MÀN HÌNH ĐẦU - 4 KPIs VẬN HÀNH HỆ THỐNG (Rows 0-3, Height 4, Width 6)
         # ======================================================================
         {
-            "name": "D1-1. Phụ tải đỉnh ngày (Pmax) & Dự phòng công suất",
+            "name": "D1-1. Phụ tải đỉnh Pmax",
             "desc": "Công suất đỉnh Pmax, giờ đỉnh, dự phòng công suất điều khiển được (không tính mặt trời/gió).",
             "display": "scalar",
             "sql": f"""
@@ -96,7 +96,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
             "col": 0, "row": 0, "size_x": 6, "size_y": 4
         },
         {
-            "name": "D1-2. Phụ tải đáy (Pmin) & Biên độ ΔP",
+            "name": "D1-2. Phụ tải đáy Pmin",
             "desc": "Đo độ co giãn phụ tải trong ngày: Pmin, giờ đáy, và biên độ chênh lệch Pmax - Pmin.",
             "display": "scalar",
             "sql": f"""
@@ -117,7 +117,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
             "col": 6, "row": 0, "size_x": 6, "size_y": 4
         },
         {
-            "name": "D1-3. Tốc độ tăng dốc phụ tải ròng chiều tối (Max Ramp)",
+            "name": "D1-3. Độ dốc tải ròng chiều tối",
             "desc": "Áp lực 'cổ vịt': Tốc độ tăng dốc phụ tải ròng lớn nhất trong cửa sổ 3 giờ (14h-20h) khi điện mặt trời tắt.",
             "display": "scalar",
             "sql": f"""
@@ -155,7 +155,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
             "col": 12, "row": 0, "size_x": 6, "size_y": 4
         },
         {
-            "name": "D1-4. Tỷ trọng Năng lượng Tái tạo (Mặt trời + Gió)",
+            "name": "D1-4. Tỷ trọng năng lượng tái tạo",
             "desc": "Mức đóng góp của năng lượng tái tạo: %RE cả ngày và %RE cao nhất theo giờ kèm giờ đạt đỉnh.",
             "display": "scalar",
             "sql": f"""
@@ -187,7 +187,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
         # NHỊP 1: 2 HERO CHARTS CHIẾN LƯỢC (Rows 4-12, Height 9, Width 12 each)
         # ======================================================================
         {
-            "name": "D1-5. [Hero 1] Đường cong con vịt (Duck Curve 24h)",
+            "name": "D1-5. Đường cong con vịt 24h",
             "desc": "Lượng hóa tác động của điện mặt trời: Phụ tải thực tế, Điện mặt trời, Điện gió và Phụ tải ròng (Net Load).",
             "display": "line",
             "sql": f"""
@@ -236,7 +236,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
             "col": 0, "row": 4, "size_x": 12, "size_y": 9
         },
         {
-            "name": "D1-6. [Hero 2] Cân bằng huy động 24 giờ: Ai đáp ứng phụ tải",
+            "name": "D1-6. Cơ cấu nguồn phát 24h",
             "desc": "Cơ cấu huy động nguồn theo giờ đáp ứng phụ tải: Than, Khí, Thủy điện, Mặt trời, Gió, Khác kèm đường Phụ tải & Chênh lệch.",
             "display": "area",
             "sql": f"""
@@ -288,26 +288,27 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
         # NHỊP 2: CUỘN XUỐNG - CHUYỂN DỊCH THEO MÙA & 3 MIỀN (Rows 13-20, Height 8)
         # ======================================================================
         {
-            "name": "D1-7. Cơ cấu sản lượng theo tháng (12 tháng gần nhất)",
-            "desc": "Chuyển dịch giữa mùa mưa và mùa khô: Tỷ trọng Thủy điện, Than, Khí, Tái tạo 12 tháng qua.",
+            "name": "D1-7. Cơ cấu sản lượng 12 tháng",
+            "desc": "Chuyển dịch giữa mùa mưa và mùa khô: Tỷ trọng Thủy điện, Than, Khí, Tái tạo 12 tháng qua (tổng hợp trực tiếp từ bảng fact giờ).",
             "display": "bar",
             "sql": f"""
                 {TARGET_DATE_CTE}
-                SELECT date_trunc('month', data_date) AS "Tháng",
+                SELECT date_trunc('month', d.full_date) AS "Tháng",
                        CASE 
-                           WHEN LOWER(energy_source) LIKE '%than%' THEN 'Than'
-                           WHEN LOWER(energy_source) LIKE '%khí%' OR LOWER(energy_source) LIKE '%gas%' THEN 'Khí'
-                           WHEN LOWER(energy_source) LIKE '%thủy điện%' THEN 'Thủy điện'
-                           WHEN LOWER(energy_source) LIKE '%mặt trời%' OR LOWER(energy_source) LIKE '%đmt%' THEN 'Mặt trời'
-                           WHEN LOWER(energy_source) LIKE '%gió%' THEN 'Gió'
+                           WHEN LOWER(s.source_name) LIKE '%than%' THEN 'Than'
+                           WHEN LOWER(s.source_name) LIKE '%khí%' THEN 'Khí'
+                           WHEN LOWER(s.source_name) LIKE '%thủy điện%' THEN 'Thủy điện'
+                           WHEN LOWER(s.source_name) LIKE '%mặt trời%' OR LOWER(s.source_name) LIKE '%đmt%' THEN 'Mặt trời'
+                           WHEN LOWER(s.source_name) LIKE '%gió%' THEN 'Gió'
                            ELSE 'Khác'
                        END AS "Nhóm nguồn",
-                       ROUND(SUM(generation_million_kwh), 1) AS "Sản lượng (GWh)"
-                FROM iceberg.silver.generation
+                       ROUND(SUM(f.generation_power_mw) / 1000.0, 1) AS "Sản lượng (GWh)"
+                FROM gold.fact_generation_power_hourly f
+                JOIN gold.dim_date d ON f.date_key = d.date_key
+                JOIN gold.dim_energy_source s ON f.energy_source_key = s.energy_source_key
                 CROSS JOIN target
-                WHERE energy_source NOT LIKE '%thương phẩm%'
-                  AND data_date >= date_add('month', -12, target.selected_date)
-                  AND data_date <= target.selected_date
+                WHERE d.full_date >= date_add('month', -12, target.selected_date)
+                  AND d.full_date <= target.selected_date
                 GROUP BY 1, 2
                 ORDER BY 1, 2
             """,
@@ -319,7 +320,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
             "col": 0, "row": 13, "size_x": 10, "size_y": 8
         },
         {
-            "name": "D1-8. Phụ tải 3 miền Bắc - Trung - Nam theo giờ",
+            "name": "D1-8. Phụ tải 24h theo 3 miền",
             "desc": "So sánh hình dạng tiêu thụ và độ lệch pha giờ đỉnh giữa 3 miền Bắc, Trung, Nam.",
             "display": "area",
             "sql": f"""
@@ -347,7 +348,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
         # NHỊP 2: BẢNG KIỂM TOÁN ĐIỀU ĐỘ CHI TIẾT (Rows 21-28, Height 8, Width 24)
         # ======================================================================
         {
-            "name": "D1-9. Bảng kiểm toán điều độ theo loại hình nguồn",
+            "name": "D1-9. Bảng đối soát nguồn phát theo giờ",
             "desc": "Số liệu kiểm toán cuối ngày: Sản lượng, Tỷ trọng, Pmax, Giờ đạt Pmax, Biên độ dao động, Hệ số sử dụng CS, Vai trò và Nhóm phát thải.",
             "display": "table",
             "sql": f"""
@@ -374,7 +375,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
                        ROUND(a.pmax_mw) AS "Pmax (MW)",
                        a.pmax_hour AS "Giờ Pmax",
                        ROUND(a.swing_mw) AS "Biên độ ΔP (MW)",
-                       ROUND(100.0 * a.mwh / NULLIF(c.capacity_mw * 24, 0), 1) AS "Hệ số sử dụng (%)",
+                       ROUND(100.0 * a.mwh / NULLIF(GREATEST(COALESCE(c.capacity_mw, 0), a.pmax_mw) * 24, 0), 1) AS "Hệ số sử dụng (%)",
                        CASE a.source_group
                          WHEN 'Than' THEN 'Nền' 
                          WHEN 'Khí' THEN 'Linh hoạt'
@@ -411,6 +412,7 @@ def deploy_dashboard_01(base_url=None, user=None, password=None):
     set_dashboard_layout(url, token, dash_id, cards_def)
     print(f"\n[SUCCESS] Deployed {len(cards_def)} cards on {DASHBOARD_NAME} (Dashboard ID: {dash_id})!")
     print(f"URL: {url}/dashboard/{dash_id}\n")
+    return dash_id
 
 
 if __name__ == "__main__":

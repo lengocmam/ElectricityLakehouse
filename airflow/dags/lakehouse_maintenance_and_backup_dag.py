@@ -76,7 +76,7 @@ with DAG(
     description="Daily Control DB Backup & Iceberg Lakehouse Maintenance",
     default_args=DEFAULT_ARGS,
     start_date=pendulum.datetime(2026, 9, 22, tz="Asia/Ho_Chi_Minh"),
-    schedule="0 15 * * *",
+    schedule="0 16 * * *",
     catchup=False,
     max_active_runs=1,
     on_success_callback=alert_dag_success,

@@ -147,12 +147,56 @@ CREATE TABLE IF NOT EXISTS gold_silver_snapshot_checkpoint (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
+CREATE TABLE IF NOT EXISTS ml_model_registry (
+    registry_id SERIAL PRIMARY KEY,
+    model_version VARCHAR(64) NOT NULL UNIQUE,
+    model_name VARCHAR(64) NOT NULL DEFAULT 'smamba_ensemble_v2',
+    run_id VARCHAR(150),
+    train_start_date DATE,
+    train_end_date DATE,
+    calib_hours INT,
+    val_hours INT,
+    val_mae_smamba DOUBLE PRECISION,
+    val_rmse_smamba DOUBLE PRECISION,
+    val_wape_smamba DOUBLE PRECISION,
+    val_mae_itransformer DOUBLE PRECISION,
+    val_mae_xgboost DOUBLE PRECISION,
+    aci_coverage_pct DOUBLE PRECISION,
+    aci_mpiw_mw DOUBLE PRECISION,
+    s3_uri TEXT NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'CHALLENGER',
+    is_champion BOOLEAN NOT NULL DEFAULT FALSE,
+    promotion_note TEXT,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ml_registry_champion ON ml_model_registry(is_champion, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS ml_drift_metrics (
+    drift_id SERIAL PRIMARY KEY,
+    eval_date DATE NOT NULL UNIQUE,
+    model_version VARCHAR(64) NOT NULL,
+    window_hours INT NOT NULL DEFAULT 168,
+    mae_7d DOUBLE PRECISION,
+    rmse_7d DOUBLE PRECISION,
+    wape_7d DOUBLE PRECISION,
+    aci_coverage_7d DOUBLE PRECISION,
+    aci_mpiw_7d DOUBLE PRECISION,
+    drift_detected BOOLEAN NOT NULL DEFAULT FALSE,
+    drift_reason TEXT,
+    created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_ml_drift_date ON ml_drift_metrics(eval_date DESC);
+
 ALTER TABLE pipeline_watermark OWNER TO lakehouse_control;
 ALTER TABLE pipeline_task_audit OWNER TO lakehouse_control;
 ALTER TABLE pipeline_dag_audit OWNER TO lakehouse_control;
 ALTER TABLE alert_event OWNER TO lakehouse_control;
 ALTER TABLE data_lineage OWNER TO lakehouse_control;
 ALTER TABLE gold_silver_snapshot_checkpoint OWNER TO lakehouse_control;
+ALTER TABLE ml_model_registry OWNER TO lakehouse_control;
+ALTER TABLE ml_drift_metrics OWNER TO lakehouse_control;
 
 GRANT SELECT, INSERT, UPDATE, DELETE
 ON TABLE pipeline_watermark
@@ -176,6 +220,14 @@ TO lakehouse_control;
 
 GRANT SELECT, INSERT, UPDATE, DELETE
 ON TABLE gold_silver_snapshot_checkpoint
+TO lakehouse_control;
+
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON TABLE ml_model_registry
+TO lakehouse_control;
+
+GRANT SELECT, INSERT, UPDATE, DELETE
+ON TABLE ml_drift_metrics
 TO lakehouse_control;
 
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public

@@ -35,11 +35,23 @@ x-airflow-common: &airflow-common
     TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
     ALERT_WEBHOOK_URL: ${ALERT_WEBHOOK_URL:-}
+    TRINO_HOST: trino
+    TRINO_PORT: "8080"
+    MINIO_ENDPOINT: http://minio:9000
+    ML_S3_BUCKET: warehouse
+    OMP_NUM_THREADS: "1"
+    MKL_NUM_THREADS: "1"
+    OPENBLAS_NUM_THREADS: "1"
+    OMP_WAIT_POLICY: PASSIVE
+    ML_TORCH_THREADS: "1"
   volumes:
     - ./airflow/dags:/opt/airflow/dags
     - ./airflow/logs:/opt/airflow/logs
     - ./airflow/plugins:/opt/airflow/plugins
     - ./scripts/spark:/opt/lakehouse/scripts/spark:ro
+    - ./scripts/ml:/opt/lakehouse/scripts/ml:ro
+    - ./s4_3thuat_toan:/opt/lakehouse/s4_3thuat_toan:ro
+    - ./scripts/metabase:/opt/lakehouse/scripts/metabase:ro
   depends_on: &airflow-common-depends-on
     postgres-init:
       condition: service_completed_successfully
