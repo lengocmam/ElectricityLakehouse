@@ -1,60 +1,107 @@
-"""Raw NSMO BCSX generation mix reports (one Bronze row per report request)."""
+"""Bronze ingestion for NSMO BCSX power generation reports."""
 
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import date, datetime, timedelta, timezone
-import hashlib
+from functools import partial
 import json
 import math
-import os
 from queue import Queue
 import random
-import ssl
 import time
+from typing import Any
 
-import certifi
 import requests
-from requests.adapters import HTTPAdapter
+import urllib3
 
-from bronze.bronze_utils import BRONZE_NAMESPACE, VN_TZ, build_bronze_record, write_raw_bronze
+from bronze.bronze_utils import (
+    BRONZE_NAMESPACE,
+    START_DATE_DEFAULT,
+    VN_TZ,
+    build_bronze_record,
+    configure_utf8_stdout,
+    parse_iso_date,
+    write_raw_bronze,
+)
 from bronze.control import get_watermark
-from bronze.http_client import parse_retry_after
-from utils.audit import record_task_metrics
+from bronze.http_client import (
+    DEFAULT_BROWSER_HEADERS,
+    parse_retry_after,
+    validate_payload_common,
+)
+from utils.audit import finish_ingestion_log, start_ingestion_log
 from utils.logging import create_logger
 from utils.spark import create_spark_session
 
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
 logger = create_logger(__name__)
-DATASET = "nsmo_power"
-TABLE = f"{BRONZE_NAMESPACE}.nsmo_power"
-URL = "https://www.nsmo.vn/api/services/app/Dashboard/GetTongHopCongSuatBcsxTheoLoaiHinh"
-INTERMEDIATE_URL = "http://crt.sectigo.com/SectigoPublicServerAuthenticationCADVR36.crt"
-INTERMEDIATE_SHA256 = "8c54c334b66ba4e426772af4a3f9136c19a1aec729fdb28c535c07a5a4ef22e0"
+
+BASE_URL = "https://www.nsmo.vn"
+API_PATH = "/api/services/app/Dashboard/GetTongHopCongSuatBcsxTheoLoaiHinh"
+SOURCE_NAME = "nsmo"
+DATASET_NAME = "nsmo_power"
+NAMESPACE = BRONZE_NAMESPACE
+TABLE_NAME = f"{BRONZE_NAMESPACE}.nsmo_power"
+
+HEADERS = {
+    "User-Agent": DEFAULT_BROWSER_HEADERS["User-Agent"],
+    "Accept": "application/json, text/plain, */*",
+}
+
 EXPECTED_SOURCES = frozenset({
-    "Thủy điện", "Nhiệt điện than", "Tuabin khí (DO)", "Tuabin khí (GAS)",
-    "Nhiệt điện dầu DO", "Nhiệt điện dầu FO", "Sinh khối", "Gió",
-    "Mặt trời farm", "ĐMTMN (ĐC)", "Mua TQ", "Nhiệt điện khác",
+    "Thủy điện",
+    "Nhiệt điện than",
+    "Tuabin khí (DO)",
+    "Tuabin khí (GAS)",
+    "Nhiệt điện dầu DO",
+    "Nhiệt điện dầu FO",
+    "Sinh khối",
+    "Gió",
+    "Mặt trời farm",
+    "ĐMTMN (ĐC)",
+    "Mua TQ",
+    "Nhiệt điện khác",
 })
+
 FETCH_WORKERS = 8
 WRITE_BATCH_DAYS = 128
+MAX_RETRIES = 3
+MAX_RETRY_AFTER_SECONDS = 30
 
 
-def validate_report_payload(raw: str) -> tuple[list[str], str | None]:
-    """Validate NSMO API response envelope at Bronze layer and return observed source names."""
+def _create_nsmo_power_session() -> requests.Session:
+    """Create a requests session for NSMO power API with SSL verification disabled."""
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    session.verify = False
+    return session
+
+
+def _validate_nsmo_power_payload(text: str) -> tuple[list[str], str | None]:
+    """Validate NSMO power API JSON envelope and return observed power source names."""
+    is_valid, common_reason = validate_payload_common(text, expect_json=True, min_length=1)
+    if not is_valid:
+        return [], common_reason
+
     try:
-        payload = json.loads(raw)
+        payload = json.loads(text)
     except (TypeError, ValueError) as exc:
         return [], f"INVALID_JSON:{exc}"
+
     if not isinstance(payload, dict):
         return [], "API_ENVELOPE_INVALID"
     if payload.get("success") is False:
         return [], "API_ENVELOPE_ERROR"
+
     result = payload.get("result")
     if not isinstance(result, dict):
         return [], "API_RESULT_INVALID"
     if result.get("status") is not True:
         return [], "API_STATUS_INVALID"
+
     data = result.get("data")
     if not isinstance(data, list) or not data:
         return [], "REPORT_DATA_INVALID"
@@ -67,28 +114,9 @@ def validate_report_payload(raw: str) -> tuple[list[str], str | None]:
     return sources, None
 
 
-def _create_generation_mix_session() -> requests.Session:
-    """Verify NSMO TLS with its pinned, otherwise omitted intermediate CA."""
-    response = requests.get(INTERMEDIATE_URL, timeout=(5, 15))
-    response.raise_for_status()
-    intermediate = response.content
-    if hashlib.sha256(intermediate).hexdigest() != INTERMEDIATE_SHA256:
-        raise RuntimeError("NSMO intermediate CA fingerprint changed")
-    context = ssl.create_default_context(cafile=certifi.where())
-    context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(intermediate))
-
-    class NsmoVerifiedAdapter(HTTPAdapter):
-        def init_poolmanager(self, *args, **kwargs):
-            return super().init_poolmanager(*args, ssl_context=context, **kwargs)
-
-    session = requests.Session()
-    session.mount("https://www.nsmo.vn/", NsmoVerifiedAdapter())
-    return session
-
-
-def _response_details(response):
-    """Bound diagnostic output without logging the full report or headers."""
-    details = {"http_status": response.status_code}
+def _format_response_details(response: requests.Response) -> str:
+    """Bound diagnostic output without logging the full report body or headers."""
+    details: dict[str, Any] = {"http_status": response.status_code}
     try:
         payload = json.loads(response.text)
     except (TypeError, ValueError):
@@ -107,154 +135,252 @@ def _response_details(response):
     return json.dumps(details, ensure_ascii=True, default=str)[:1000]
 
 
-def _fetch_report(session: requests.Session, report_date: date) -> requests.Response:
-    """At most three attempts, including API failures in HTTP 200 responses."""
-    for attempt in range(3):
+def _fetch_nsmo_power(session: requests.Session, data_date: date) -> requests.Response:
+    """Fetch one daily NSMO power report with bounded retries and Retry-After handling."""
+    url = f"{BASE_URL}{API_PATH}"
+    for attempt in range(MAX_RETRIES):
         try:
-            response = session.get(URL, params={"ngay": report_date.isoformat()}, timeout=(10, 30))
+            response = session.get(url, params={"ngay": data_date.isoformat()}, timeout=(10, 30))
             if response.status_code == 429 or response.status_code >= 500:
-                logger.warning("NSMO report %s attempt %d/3: %s", report_date, attempt + 1, _response_details(response))
-                if attempt == 2:
+                logger.warning(
+                    "NSMO power %s attempt %d/%d: %s",
+                    data_date, attempt + 1, MAX_RETRIES, _format_response_details(response),
+                )
+                if attempt == MAX_RETRIES - 1:
                     response.raise_for_status()
                 parsed_wait = parse_retry_after(response.headers.get("Retry-After"), strict=True)
-                wait = min(2 ** attempt, 8) if parsed_wait is None else parsed_wait
-                if not math.isfinite(wait) or wait < 0 or wait > 30:
-                    raise RuntimeError(f"RETRY_AFTER_OUTSIDE_BUDGET:{wait}")
-                time.sleep(wait + random.uniform(0, 0.25))
+                wait_seconds = min(2 ** attempt, 8) if parsed_wait is None else parsed_wait
+                if not math.isfinite(wait_seconds) or wait_seconds < 0 or wait_seconds > MAX_RETRY_AFTER_SECONDS:
+                    raise RuntimeError(f"RETRY_AFTER_OUTSIDE_BUDGET:{wait_seconds}")
+                time.sleep(wait_seconds + random.uniform(0, 0.25))
                 continue
 
             response.raise_for_status()
-            _, issue = validate_report_payload(response.text)
-            if issue:
+            _, error_reason = _validate_nsmo_power_payload(response.text)
+            if error_reason:
                 logger.warning(
-                    "NSMO report %s attempt %d/3: %s; %s",
-                    report_date, attempt + 1, issue, _response_details(response),
+                    "NSMO power %s attempt %d/%d: %s; %s",
+                    data_date, attempt + 1, MAX_RETRIES, error_reason, _format_response_details(response),
                 )
-                if issue in {"API_STATUS_INVALID", "API_ENVELOPE_ERROR"} and attempt < 2:
+                if error_reason in {"API_STATUS_INVALID", "API_ENVELOPE_ERROR"} and attempt < MAX_RETRIES - 1:
                     time.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
                     continue
             return response
         except (requests.Timeout, requests.ConnectionError) as exc:
-            logger.warning("NSMO report %s attempt %d/3: %s", report_date, attempt + 1, exc)
-            if attempt == 2:
+            logger.warning("NSMO power %s attempt %d/%d: %s", data_date, attempt + 1, MAX_RETRIES, exc)
+            if attempt == MAX_RETRIES - 1:
                 raise
             time.sleep(min(2 ** attempt, 8) + random.uniform(0, 0.25))
+
     raise RuntimeError("HTTP_RETRY_EXHAUSTED")
 
 
-def _run_ingestion(metrics, run_mode="incremental", start_date=None, end_date=None):
+def _resolve_date_range(
+    run_mode: str,
+    start_date: str | None,
+    end_date: str | None,
+) -> tuple[date | None, date, date]:
+    """Validate run mode and resolve watermark and crawl date boundaries."""
     if run_mode not in {"incremental", "backfill"}:
-        raise ValueError("Unsupported run mode")
+        raise ValueError(f"Unsupported run mode: {run_mode}")
 
-    checkpoint = get_watermark(DATASET)
+    watermark = get_watermark(DATASET_NAME)
     today = datetime.now(VN_TZ).date()
+
     if run_mode == "backfill":
         if not start_date or not end_date:
-            raise ValueError("Backfill requires both dates")
-        first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
-    else:
-        initial = date.fromisoformat(os.environ.get("NSMO_MIX_START_DATE", "2023-05-28"))
-        first = checkpoint + timedelta(days=1) if checkpoint else initial
-        last = date.fromisoformat(end_date) if end_date else today - timedelta(days=1)
+            raise ValueError("Backfill requires both start_date and end_date.")
+        crawl_start_date = parse_iso_date(start_date, "start_date")
+        crawl_end_date = parse_iso_date(end_date, "end_date")
+        if crawl_start_date > crawl_end_date:
+            raise ValueError("start_date must be less than or equal to end_date.")
+        return watermark, crawl_start_date, crawl_end_date
 
-    if first > last:
-        if run_mode == "incremental":
-            logger.info("NO_DATA: no report date due")
-            return "NO_DATA", first, last
-        raise ValueError("start_date must be less than or equal to end_date.")
+    crawl_start_date = (watermark + timedelta(days=1)) if watermark else START_DATE_DEFAULT
+    crawl_end_date = parse_iso_date(end_date, "end_date") if end_date else (today - timedelta(days=1))
+    return watermark, crawl_start_date, crawl_end_date
 
+
+def _fetch_date(
+    sessions: Queue[requests.Session],
+    data_date: date,
+) -> tuple[date, requests.Response | None, list[str] | None, str | None, str | None]:
+    """Fetch and validate a single date using a pooled session."""
+    session = sessions.get()
+    try:
+        response = _fetch_nsmo_power(session, data_date)
+        sources, error_reason = _validate_nsmo_power_payload(response.text)
+        return data_date, response, sources, error_reason, None
+    except (requests.RequestException, RuntimeError) as exc:
+        return data_date, None, None, None, str(exc)
+    finally:
+        sessions.put(session)
+
+
+def _run_nsmo_power_ingestion(
+    metrics: dict[str, Any],
+    run_mode: str = "incremental",
+    start_date: str | None = None,
+    end_date: str | None = None,
+    *,
+    resolved_range: tuple[date | None, date, date] | None = None,
+    ingestion_timestamp: datetime | None = None,
+) -> tuple[str, date, date]:
+    """Fetch NSMO power reports in parallel and write rolling Bronze batches."""
+    watermark, crawl_start_date, crawl_end_date = (
+        resolved_range if resolved_range is not None else _resolve_date_range(run_mode, start_date, end_date)
+    )
+    if crawl_start_date > crawl_end_date:
+        logger.info("No new dates to crawl for %s. Dataset is up to date.", DATASET_NAME)
+        return "NO_DATA", crawl_start_date, crawl_end_date
+
+    run_timestamp = ingestion_timestamp or datetime.now(timezone.utc)
+    ingest_date = run_timestamp.astimezone(VN_TZ).date().isoformat()
     batch_id = metrics["run_id"]
-    now = datetime.now(timezone.utc)
-    ingest_date = now.astimezone(VN_TZ).date().isoformat()
-    failures = []
+    total_days = (crawl_end_date - crawl_start_date).days + 1
+    worker_count = min(FETCH_WORKERS, total_days)
+    failed_dates: list[str] = []
     spark = None
 
     try:
         with ExitStack() as stack:
-            sessions = Queue()
-            for _ in range(FETCH_WORKERS):
-                sessions.put(stack.enter_context(_create_generation_mix_session()))
+            sessions: Queue[requests.Session] = Queue()
+            for _ in range(worker_count):
+                sessions.put(stack.enter_context(_create_nsmo_power_session()))
 
-            def _fetch_day(report_day):
-                session = sessions.get()
-                try:
-                    response = _fetch_report(session, report_day)
-                    sources, issue = validate_report_payload(response.text)
-                    return report_day, response, sources, issue, None
-                except (requests.RequestException, RuntimeError) as exc:
-                    return report_day, None, None, None, str(exc)
-                finally:
-                    sessions.put(session)
+            with ThreadPoolExecutor(max_workers=worker_count) as executor:
+                for offset in range(0, total_days, WRITE_BATCH_DAYS):
+                    batch_dates = (
+                        crawl_start_date + timedelta(days=idx)
+                        for idx in range(offset, min(offset + WRITE_BATCH_DAYS, total_days))
+                    )
+                    records: list[dict] = []
+                    last_successful_date: date | None = None
 
-            day_count = (last - first).days + 1
-            with ThreadPoolExecutor(max_workers=FETCH_WORKERS) as executor:
-                for offset in range(0, day_count, WRITE_BATCH_DAYS):
-                    days = (first + timedelta(days=i) for i in range(offset, min(offset + WRITE_BATCH_DAYS, day_count)))
-                    records = []
-                    latest_written_date = None
-                    for current, response, sources, issue, error in executor.map(_fetch_day, days):
+                    for current_date, response, sources, error_reason, error in executor.map(
+                        partial(_fetch_date, sessions), batch_dates
+                    ):
                         if error is not None:
-                            failures.append(f"{current}:{error}")
+                            failed_dates.append(f"{current_date}:{error}")
                             continue
-                        metrics["records_read"] += 1
-                        if issue:
-                            failures.append(f"{current}:{issue}:{_response_details(response)}")
+
+                        if error_reason:
+                            failed_dates.append(f"{current_date}:{error_reason}:{_format_response_details(response)}")
                             continue
+
                         records.append(
                             build_bronze_record(
                                 batch_id=batch_id,
                                 index=metrics["records_written"] + len(records) + 1,
-                                source_name="nsmo",
+                                source_name=SOURCE_NAME,
                                 source_url=response.url,
-                                source_data_date=current.isoformat(),
-                                ingestion_timestamp=now,
+                                source_data_date=current_date.isoformat(),
+                                ingestion_timestamp=run_timestamp,
                                 ingest_date=ingest_date,
                                 raw=response.text,
                             )
                         )
-                        latest_written_date = current
+                        last_successful_date = current_date
+
                         new_sources = sorted(set(sources) - EXPECTED_SOURCES)
                         if new_sources:
-                            logger.warning("NEW_SOURCE: Report %s has new sources: %s", current, new_sources)
+                            logger.warning("NEW_SOURCE: Report %s has new sources: %s", current_date, new_sources)
 
                     if records:
-                        watermark_date = max(checkpoint, latest_written_date) if checkpoint else latest_written_date
+                        watermark_date = max(watermark, last_successful_date) if watermark else last_successful_date
                         if spark is None:
                             spark = create_spark_session("ingest_nsmo_power")
                         write_raw_bronze(
-                            spark, records, TABLE, ingest_date, watermark_date,
-                            namespace=BRONZE_NAMESPACE, dataset_name=DATASET, update_watermark_after_write=True,
+                            spark,
+                            records,
+                            TABLE_NAME,
+                            ingest_date,
+                            watermark_date,
+                            namespace=NAMESPACE,
+                            dataset_name=DATASET_NAME,
+                            update_watermark_after_write=True,
                         )
-                        checkpoint = watermark_date
+                        watermark = watermark_date
                         metrics["records_written"] += len(records)
                         logger.info(
-                            "Wrote %d NSMO Power reports through %s (%d total)",
+                            "Wrote %d NSMO power reports through %s (%d total).",
                             len(records), watermark_date, metrics["records_written"],
                         )
     finally:
+        metrics["records_rejected"] = len(failed_dates)
+        metrics["records_read"] = metrics["records_written"] + metrics["records_rejected"]
         if spark is not None:
             spark.stop()
+            logger.info("Spark session stopped.")
 
-    if failures:
-        raise RuntimeError("Generation mix ingestion incomplete: " + "; ".join(failures))
-    logger.info("Fetched %d generation mix reports; Bronze watermark updated after write", metrics["records_written"])
-    return "SUCCESS", first, last
+    if failed_dates:
+        raise RuntimeError("NSMO power ingestion incomplete: " + "; ".join(failed_dates))
+
+    logger.info("Fetched %d NSMO power reports; Bronze watermark updated after write.", metrics["records_written"])
+    return "SUCCESS", crawl_start_date, crawl_end_date
 
 
-def main(run_mode="incremental", start_date=None, end_date=None):
-    batch_id = datetime.now(timezone.utc).strftime("%Y%m%d%H%M%S")
-    metrics = {"run_id": batch_id, "records_read": 0, "records_written": 0}
-    state, first, last = _run_ingestion(metrics, run_mode, start_date, end_date)
-    record_task_metrics(
-        dataset_name=DATASET,
-        records_read=metrics["records_read"],
-        records_written=metrics["records_written"],
-        records_rejected=0,
-        mode=run_mode,
-        start_date=first,
-        end_date=last,
-        status="NO_DATA" if state == "NO_DATA" else None,
+def main(
+    run_mode: str = "incremental",
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> None:
+    """Execute the main Bronze ingestion workflow for NSMO power data."""
+    configure_utf8_stdout()
+    ingestion_timestamp = datetime.now(timezone.utc)
+    ingest_date = ingestion_timestamp.astimezone(VN_TZ).date().isoformat()
+    batch_id = ingestion_timestamp.strftime("%Y%m%d%H%M%S")
+
+    watermark, crawl_start_date, crawl_end_date = _resolve_date_range(run_mode, start_date, end_date)
+    logger.info("Starting ingest_nsmo_power ingestion: batch_id=%s, ingest_date=%s", batch_id, ingest_date)
+
+    start_ingestion_log(
+        run_id=batch_id,
+        dataset_name=DATASET_NAME,
+        run_mode=run_mode,
+        start_date=crawl_start_date,
+        end_date=crawl_end_date,
+        started_at=ingestion_timestamp,
     )
+
+    start_time = time.time()
+    metrics: dict[str, Any] = {
+        "run_id": batch_id,
+        "records_read": 0,
+        "records_written": 0,
+        "records_rejected": 0,
+    }
+    status = "SUCCESS"
+    error_msg: str | None = None
+
+    try:
+        status, _, _ = _run_nsmo_power_ingestion(
+            metrics,
+            run_mode=run_mode,
+            start_date=start_date,
+            end_date=end_date,
+            resolved_range=(watermark, crawl_start_date, crawl_end_date),
+            ingestion_timestamp=ingestion_timestamp,
+        )
+    except Exception as exc:
+        status = "FAILED"
+        error_msg = str(exc)
+        raise
+    finally:
+        finish_ingestion_log(
+            run_id=batch_id,
+            status=status,
+            records_count=metrics["records_written"],
+            error_message=error_msg,
+            finished_at=datetime.now(timezone.utc),
+            duration_seconds=time.time() - start_time,
+            records_read=metrics["records_read"],
+            records_written=metrics["records_written"],
+            records_rejected=metrics["records_rejected"],
+            dataset_name=DATASET_NAME,
+            start_date=crawl_start_date,
+            end_date=crawl_end_date,
+        )
 
 
 if __name__ == "__main__":

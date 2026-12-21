@@ -293,13 +293,13 @@ def test_mix_bronze_watermark():
             return SimpleNamespace(text="{}", url=f"https://example.test/{report_day}")
 
         metrics = {"run_id": "watermark-test", "records_read": 0, "records_written": 0}
-        with patch.object(mix, "_create_generation_mix_session", return_value=FakeSession()),\
-             patch.object(mix, "_fetch_report", side_effect=fetch),\
-             patch.object(mix, "validate_report_payload", return_value=([next(iter(mix.EXPECTED_SOURCES))], None)),\
+        with patch.object(mix, "_create_nsmo_power_session", return_value=FakeSession()),\
+             patch.object(mix, "_fetch_nsmo_power", side_effect=fetch),\
+             patch.object(mix, "_validate_nsmo_power_payload", return_value=([next(iter(mix.EXPECTED_SOURCES))], None)),\
              patch.object(mix, "get_watermark", return_value=checkpoint),\
              patch.object(mix, "create_spark_session", return_value=SimpleNamespace(stop=lambda: None)),\
              patch.object(mix, "write_raw_bronze") as write:
-            mix._run_ingestion(metrics, mode, first, last)
+            mix._run_nsmo_power_ingestion(metrics, mode, first, last)
         assert metrics["records_written"] == len(requested)
         assert write.call_args.kwargs["update_watermark_after_write"] is True
         return requested, write.call_args.args[4]

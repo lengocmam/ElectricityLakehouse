@@ -34,7 +34,6 @@ def _patch_db(watermark=None):
     audit = SimpleNamespace(
         start_ingestion_log=stack.enter_context(patch.object(bronze_utils, "start_ingestion_log")),
         finish_ingestion_log=stack.enter_context(patch.object(bronze_utils, "finish_ingestion_log")),
-        record_task_metrics=stack.enter_context(patch.object(nsmo_power, "record_task_metrics")),
     )
     return stack, control, audit
 
@@ -289,17 +288,32 @@ def test_nsmo_power_payload_and_watermark_contract():
     valid = json.dumps({"success": True, "result": {"status": True, "data": [
         {"tenDuLieu": "Thủy điện", "congSuat": {"2026-10-01T01:00:00": 100.5}},
     ]}})
-    sources, issue = nsmo_power.validate_report_payload(valid)
-    assert issue is None and sources == ["Thủy điện"]
+    sources, error_reason = nsmo_power._validate_nsmo_power_payload(valid)
+    assert error_reason is None and sources == ["Thủy điện"]
 
-    _, bad_status = nsmo_power.validate_report_payload(json.dumps({"success": True, "result": {"status": False, "data": []}}))
+    _, bad_status = nsmo_power._validate_nsmo_power_payload(
+        json.dumps({"success": True, "result": {"status": False, "data": []}})
+    )
     assert bad_status == "API_STATUS_INVALID"
 
-    # Verify strict Retry-After budget rejection in _fetch_report
+    _, html_maintenance = nsmo_power._validate_nsmo_power_payload("<html><body>Hệ thống đang bảo trì</body></html>")
+    assert html_maintenance == "MAINTENANCE_PAGE"
+
+    # Verify strict Retry-After budget rejection in _fetch_nsmo_power
     resp_429 = SimpleNamespace(status_code=429, text="{}", headers={"Retry-After": "999"}, raise_for_status=lambda: None)
     session = SimpleNamespace(get=lambda *a, **kw: resp_429)
     with pytest.raises(RuntimeError, match="RETRY_AFTER_OUTSIDE_BUDGET"):
-        nsmo_power._fetch_report(session, date(2026, 10, 1))
+        nsmo_power._fetch_nsmo_power(session, date(2026, 10, 1))
+
+    # Verify main() records start/finish audit logs on NO_DATA incremental run
+    today_vn = datetime.now(nsmo_power.VN_TZ).date()
+    with patch.object(nsmo_power, "get_watermark", return_value=today_vn), \
+         patch.object(nsmo_power, "start_ingestion_log") as start_log, \
+         patch.object(nsmo_power, "finish_ingestion_log") as finish_log:
+        nsmo_power.main(run_mode="incremental")
+    start_log.assert_called_once()
+    assert finish_log.call_args.kwargs["status"] == "NO_DATA"
+    assert finish_log.call_args.kwargs["dataset_name"] == nsmo_power.DATASET_NAME
 
 
 def test_ingest_bronze_cli_dispatch():

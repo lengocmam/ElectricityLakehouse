@@ -53,13 +53,13 @@ class ParallelPowerTests(unittest.TestCase):
         with patch.object(mix, "get_watermark", return_value=None),\
              patch.object(mix, "write_raw_bronze") as write_mock,\
              patch.object(mix, "create_spark_session", return_value=MagicMock()) as spark_mock,\
-             patch.object(mix, "_create_generation_mix_session", side_effect=make_session),\
-             patch.object(mix, "_fetch_report", side_effect=fetch):
+             patch.object(mix, "_create_nsmo_power_session", side_effect=make_session),\
+             patch.object(mix, "_fetch_nsmo_power", side_effect=fetch):
             if failing_day:
                 with self.assertRaisesRegex(RuntimeError, "temporary API error"):
-                    mix._run_ingestion(metrics, "backfill", "2024-06-15", end_day)
+                    mix._run_nsmo_power_ingestion(metrics, "backfill", "2024-06-15", end_day)
             else:
-                mix._run_ingestion(metrics, "backfill", "2024-06-15", end_day)
+                mix._run_nsmo_power_ingestion(metrics, "backfill", "2024-06-15", end_day)
         return metrics, write_mock, spark_mock, peak, sessions
 
     def test_parallel_fetch_keeps_order_and_unique_keys(self):

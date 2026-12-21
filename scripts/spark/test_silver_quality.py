@@ -44,7 +44,7 @@ def test_circuit_breaker():
 
 
 def test_nsmo_power_envelope_validator():
-    from bronze.nsmo_power import EXPECTED_SOURCES, validate_report_payload
+    from bronze.nsmo_power import EXPECTED_SOURCES, _validate_nsmo_power_payload
     day = date(2026, 11, 5)
     first = datetime.combine(day, datetime.min.time()) + timedelta(minutes=30)
     stamps = [(first + timedelta(minutes=30 * i)).isoformat(timespec="seconds") for i in range(48)]
@@ -53,10 +53,10 @@ def test_nsmo_power_envelope_validator():
         for name in sorted(EXPECTED_SOURCES)
     ]}}
     raw = json.dumps(payload, ensure_ascii=False)
-    sources, issue = validate_report_payload(raw)
-    assert issue is None and len(sources) == len(EXPECTED_SOURCES)
-    assert validate_report_payload("{invalid json")[1].startswith("INVALID_JSON")
-    assert validate_report_payload(json.dumps({"success": True, "result": {"status": False, "data": []}}))[1] == "API_STATUS_INVALID"
+    sources, error_reason = _validate_nsmo_power_payload(raw)
+    assert error_reason is None and len(sources) == len(EXPECTED_SOURCES)
+    assert _validate_nsmo_power_payload("{invalid json")[1].startswith("INVALID_JSON")
+    assert _validate_nsmo_power_payload(json.dumps({"success": True, "result": {"status": False, "data": []}}))[1] == "API_STATUS_INVALID"
 
 
 def test_nsmo_power_contract_and_grain():
