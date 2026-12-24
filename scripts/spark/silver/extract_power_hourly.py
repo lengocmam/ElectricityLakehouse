@@ -1,60 +1,51 @@
 """Extract all 30-minute NSMO generation readings from Bronze reports."""
 
-from datetime import date, datetime
-import hashlib
-import json
-
 from pyspark.sql import DataFrame
+from pyspark.sql.functions import col, explode, from_json, to_timestamp_ntz
 from pyspark.sql.types import (
-    DateType,
+    ArrayType,
     DoubleType,
+    MapType,
     StringType,
     StructField,
     StructType,
-    TimestampNTZType,
 )
 
-EXTRACT_SCHEMA = StructType([
-    StructField("bronze_key", StringType(), False),
-    StructField("report_date", DateType(), False),
-    StructField("generation_source_name", StringType(), True),
-    StructField("source_timestamp_raw", StringType(), True),
-    StructField("observation_timestamp_local", TimestampNTZType(), True),
-    StructField("generation_power_mw", DoubleType(), True),
-    StructField("source_payload_hash", StringType(), False),
-    StructField("validation_error", StringType(), True),
+POWER_SCHEMA = StructType([
+    StructField(
+        "result",
+        StructType([
+            StructField(
+                "data",
+                ArrayType(
+                    StructType([
+                        StructField("tenDuLieu", StringType()),
+                        StructField("congSuat", MapType(StringType(), DoubleType())),
+                    ])
+                ),
+            )
+        ]),
+    )
 ])
 
 
-def _extract_record(record):
-    report_date = date.fromisoformat(record.source_data_date)
-    digest = hashlib.sha256(record.raw.encode("utf-8")).hexdigest()
-    try:
-        payload = json.loads(record.raw)
-        data = payload["result"]["data"]
-        rows = [
-            (
-                record.bronze_key,
-                report_date,
-                item["tenDuLieu"],
-                stamp,
-                datetime.fromisoformat(stamp),
-                float(power),
-                digest,
-                None,
-            )
-            for item in data
-            for stamp, power in item["congSuat"].items()
-        ]
-        if not rows:
-            return [(record.bronze_key, report_date, None, None, None, None, digest, "EMPTY_DATA")]
-        return rows
-    except Exception as exc:
-        return [(record.bronze_key, report_date, None, None, None, None, digest, f"PARSE_ERROR:{exc}")]
-
-
 def extract_power_hourly(bronze_df: DataFrame) -> DataFrame:
-    """Extract all 48 readings/source from NSMO Power reports."""
-    return bronze_df.sparkSession.createDataFrame(
-        bronze_df.rdd.flatMap(_extract_record), EXTRACT_SCHEMA
+    """Extract all 48 readings/source from NSMO Power reports using Spark SQL from_json."""
+    item = explode(from_json("raw", POWER_SCHEMA)["result"]["data"])
+    return (
+        bronze_df.select("bronze_key", "source_data_date", item.alias("item"))
+        .select(
+            "bronze_key",
+            "source_data_date",
+            col("item.tenDuLieu").alias("generation_source_name"),
+            explode(col("item.congSuat")).alias("stamp", "generation_power_mw"),
+        )
+        .withColumn("observation_timestamp_local", to_timestamp_ntz(col("stamp")))
+        .select(
+            "bronze_key",
+            "source_data_date",
+            "generation_source_name",
+            "observation_timestamp_local",
+            "generation_power_mw",
+        )
     )

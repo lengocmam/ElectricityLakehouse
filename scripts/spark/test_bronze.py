@@ -95,10 +95,9 @@ def test_build_bronze_record_matches_schema():
     assert list(rec.keys()) == schema_fields
     assert rec["bronze_key"] == "20261015050000_7"
 
-    padded = bronze_utils.build_bronze_record(
+    window_rec = bronze_utils.build_bronze_record(
         batch_id="20261015050000",
         index=7,
-        key_padding=6,
         source_name="open-meteo",
         source_url="https://archive-api.open-meteo.com",
         source_data_start_date="2026-10-01",
@@ -107,8 +106,8 @@ def test_build_bronze_record_matches_schema():
         ingest_date="2026-10-15",
         raw="{}",
     )
-    assert padded["bronze_key"] == "20261015050000_000007"
-    assert padded["source_data_date"] is None
+    assert window_rec["bronze_key"] == "20261015050000_7"
+    assert window_rec["source_data_date"] is None
 
 
 def test_resolve_run_context_modes_and_validation():
@@ -275,8 +274,8 @@ def test_open_meteo_validator_and_window_crawling():
         )
     assert not failed
     assert len(records) == 2
-    assert records[0]["bronze_key"] == "20261021000000_000001"
-    assert records[1]["bronze_key"] == "20261021000000_000002"
+    assert records[0]["bronze_key"] == "20261021000000_1"
+    assert records[1]["bronze_key"] == "20261021000000_2"
     assert records[0]["source_data_start_date"] == "2026-10-01"
     assert records[0]["source_data_end_date"] == "2026-10-14"
     assert records[1]["source_data_start_date"] == "2026-10-15"

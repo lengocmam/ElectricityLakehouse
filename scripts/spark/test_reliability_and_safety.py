@@ -278,7 +278,7 @@ def test_gold_merge_writer():
 
 
 def test_mix_bronze_watermark():
-    """Bronze publishes the furthest written report date without regressing on backfill."""
+    """Bronze advances watermark on incremental runs and leaves it untouched on backfill."""
     from bronze import nsmo_power as mix
 
     class FakeSession:
@@ -301,7 +301,8 @@ def test_mix_bronze_watermark():
              patch.object(mix, "write_raw_bronze") as write:
             mix._run_nsmo_power_ingestion(metrics, mode, first, last)
         assert metrics["records_written"] == len(requested)
-        assert write.call_args.kwargs["update_watermark_after_write"] is True
+        expected_update = mode == "incremental"
+        assert write.call_args.kwargs["update_watermark_after_write"] is expected_update
         return requested, write.call_args.args[4]
 
     today = datetime.now(mix.VN_TZ).date()
@@ -312,7 +313,11 @@ def test_mix_bronze_watermark():
 
     old_day = today - timedelta(days=5)
     requested, watermark = run("backfill", checkpoint, old_day.isoformat(), old_day.isoformat())
-    assert requested == [old_day] and watermark == checkpoint
+    assert requested == [old_day] and watermark is None
+
+    newer_day = today - timedelta(days=1)
+    requested, watermark = run("backfill", checkpoint, newer_day.isoformat(), newer_day.isoformat())
+    assert requested == [newer_day] and watermark is None
     print("\n[TEST 7/7] Generation Mix Bronze watermark passed.")
 
 

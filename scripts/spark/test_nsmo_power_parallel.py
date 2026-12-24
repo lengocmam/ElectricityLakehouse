@@ -21,7 +21,7 @@ from bronze import nsmo_power as mix
 
 
 class ParallelPowerTests(unittest.TestCase):
-    def _run_ingestion(self, failing_day=None, end_day="2024-06-24"):
+    def _run_ingestion(self, failing_day=None, end_day="2024-06-24", run_mode="incremental"):
         lock = threading.Lock()
         active = 0
         peak = 0
@@ -50,16 +50,18 @@ class ParallelPowerTests(unittest.TestCase):
                     active -= 1
 
         metrics = {"run_id": "batch", "records_read": 0, "records_written": 0}
-        with patch.object(mix, "get_watermark", return_value=None),\
+        initial_wm = date(2024, 6, 14) if run_mode == "incremental" else None
+        start_arg = "2024-06-15" if run_mode == "backfill" else None
+        with patch.object(mix, "get_watermark", return_value=initial_wm),\
              patch.object(mix, "write_raw_bronze") as write_mock,\
              patch.object(mix, "create_spark_session", return_value=MagicMock()) as spark_mock,\
              patch.object(mix, "_create_nsmo_power_session", side_effect=make_session),\
              patch.object(mix, "_fetch_nsmo_power", side_effect=fetch):
             if failing_day:
                 with self.assertRaisesRegex(RuntimeError, "temporary API error"):
-                    mix._run_nsmo_power_ingestion(metrics, "backfill", "2024-06-15", end_day)
+                    mix._run_nsmo_power_ingestion(metrics, run_mode, start_arg, end_day)
             else:
-                mix._run_nsmo_power_ingestion(metrics, "backfill", "2024-06-15", end_day)
+                mix._run_nsmo_power_ingestion(metrics, run_mode, start_arg, end_day)
         return metrics, write_mock, spark_mock, peak, sessions
 
     def test_parallel_fetch_keeps_order_and_unique_keys(self):
@@ -100,6 +102,13 @@ class ParallelPowerTests(unittest.TestCase):
         self.assertEqual(second[1][0]["bronze_key"], "batch_128")
         self.assertEqual(second[4], last)
         self.assertEqual(metrics["records_written"], 129)
+        create_spark.assert_called_once()
+
+    def test_backfill_does_not_update_watermark(self):
+        metrics, write, create_spark, _, _ = self._run_ingestion(run_mode="backfill")
+        self.assertEqual(metrics["records_written"], 10)
+        self.assertIsNone(write.call_args.args[4])
+        self.assertFalse(write.call_args.kwargs["update_watermark_after_write"])
         create_spark.assert_called_once()
 
 

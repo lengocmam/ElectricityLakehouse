@@ -33,6 +33,7 @@ GOLD_TABLES = [
     "nessie.gold.fact_hydro_status",
     "nessie.gold.fact_generation_daily",
     "nessie.gold.fact_generation_power_daily",
+    "nessie.gold.fact_ml_day_ahead_dispatch",
     "nessie.gold.dim_date",
     "nessie.gold.dim_time",
     "nessie.gold.dim_region",
@@ -41,6 +42,18 @@ GOLD_TABLES = [
     "nessie.gold.dim_energy_source",
     "nessie.gold.dim_period",
 ]
+
+
+def _ensure_gc_enabled(spark: SparkSession, table_name: str) -> None:
+    """Enable Iceberg table GC (single-branch Nessie catalog usage)."""
+    try:
+        rows = spark.sql(f"SHOW TBLPROPERTIES {table_name} ('gc.enabled')").collect()
+        current_val = str(rows[0][1]).strip().lower() if rows and len(rows[0]) > 1 else ""
+        if current_val != "true":
+            logger.info("Enabling gc.enabled=true for %s (was %r)", table_name, current_val)
+            spark.sql(f"ALTER TABLE {table_name} SET TBLPROPERTIES ('gc.enabled' = 'true')")
+    except Exception as exc:
+        logger.warning("Could not enable gc.enabled for %s: %s", table_name, exc)
 
 
 def _expire_snapshots(spark: SparkSession, table_name: str, retention_days: int = 7, retain_last: int = 10) -> None:
@@ -56,8 +69,9 @@ def _expire_snapshots(spark: SparkSession, table_name: str, retention_days: int 
             f"older_than => TIMESTAMP '{cutoff_ts}', "
             f"retain_last => {retain_last})"
         )
-        spark.sql(sql)
-        logger.info("Snapshot expiration completed for %s", table_name)
+        rows = spark.sql(sql).collect()
+        summary = rows[0].asDict() if rows else {}
+        logger.info("Snapshot expiration completed for %s: %s", table_name, summary)
     except Exception as exc:
         logger.warning("Could not expire snapshots for %s: %s", table_name, exc)
 
@@ -72,10 +86,11 @@ def _remove_orphan_files(spark: SparkSession, table_name: str, retention_days: i
         sql = (
             f"CALL nessie.system.remove_orphan_files("
             f"table => '{table_name}', "
-            f"older_than => TIMESTAMP '{cutoff_ts}')"
+            f"older_than => TIMESTAMP '{cutoff_ts}', "
+            f"prefix_listing => true)"
         )
-        spark.sql(sql)
-        logger.info("Orphan file cleanup completed for %s", table_name)
+        deleted_count = spark.sql(sql).count()
+        logger.info("Orphan file cleanup completed for %s: %d files deleted", table_name, deleted_count)
     except Exception as exc:
         logger.warning("Could not remove orphan files for %s: %s", table_name, exc)
 
@@ -85,8 +100,9 @@ def _rewrite_data_files(spark: SparkSession, table_name: str) -> None:
     logger.info("Compacting data files for %s", table_name)
     try:
         sql = f"CALL nessie.system.rewrite_data_files(table => '{table_name}')"
-        spark.sql(sql)
-        logger.info("Data file compaction completed for %s", table_name)
+        rows = spark.sql(sql).collect()
+        summary = rows[0].asDict() if rows else {}
+        logger.info("Data file compaction completed for %s: %s", table_name, summary)
     except Exception as exc:
         logger.warning("Could not compact data files for %s: %s", table_name, exc)
 
@@ -105,6 +121,9 @@ def _maintain_table(
         return
 
     logger.info("Starting maintenance for %s", table_name)
+
+    if do_expire or do_orphans:
+        _ensure_gc_enabled(spark, table_name)
 
     if do_compaction:
         _rewrite_data_files(spark, table_name)
