@@ -173,14 +173,6 @@ LINEAGE_REGISTRY: dict[str, list[tuple[str, str, str, str, str]]] = {
     "gold_processing.gold_generation_power_daily": _gold_fact_lineage("power_daily", "fact_generation_power_daily"),
 }
 
-NSMO_TASKS: frozenset[str] = frozenset({
-    "bronze_ingestion.ingest_nsmo_power",
-    "silver_processing.silver_power_hourly",
-    "gold_processing.gold_generation_power_hourly",
-    "silver_processing.silver_load",
-    "gold_processing.gold_load_hourly",
-})
-
 
 def _extract_task_context(context: dict[str, Any], default_mode: Optional[str] = None) -> dict[str, Any]:
     """Extract normalized task metadata and run parameters from an Airflow callback context."""
@@ -246,10 +238,8 @@ def _record_task_lineage(
     dag_id: str,
     task_id: str,
     run_id: Optional[str],
-    records_written: Optional[int] = None,
-    records_rejected: Optional[int] = None,
 ) -> None:
-    """Record registered table lineage for a completed task with committed rows."""
+    """Record registered table lineage for a completed task."""
     entries = _lookup_by_task_id(LINEAGE_REGISTRY, task_id)
     if not entries:
         return
@@ -259,11 +249,6 @@ def _record_task_lineage(
             if cur is None:
                 return
             for src_name, src_layer, tgt_name, tgt_layer, transform in entries:
-                is_reject = tgt_name.endswith("_reject")
-                if is_reject and records_rejected == 0:
-                    continue
-                if not is_reject and records_written == 0:
-                    continue
                 cur.execute(
                     """
                     INSERT INTO data_lineage (
@@ -640,31 +625,14 @@ def check_duration_anomaly_and_audit(context: dict[str, Any]) -> None:
     """Callback triggered on successful task execution to audit, trace lineage, and detect duration anomalies."""
     ctx = _extract_task_context(context)
     ti = ctx["ti"]
-    dag_id, task_id, run_id, try_number = ctx["dag_id"], ctx["task_id"], ctx["run_id"], ctx["try_number"]
+    dag_id, task_id, run_id = ctx["dag_id"], ctx["task_id"], ctx["run_id"]
     duration_sec = ti.duration if ti and ti.duration else 0.0
-
-    app_state = None
-    records_written = records_rejected = None
-    if task_id in NSMO_TASKS:
-        try:
-            with _db_cursor() as cur:
-                if cur is not None:
-                    cur.execute(
-                        "SELECT state, records_written, records_rejected FROM pipeline_task_audit "
-                        "WHERE dag_id = %s AND task_id = %s AND run_id = %s AND try_number = %s;",
-                        (dag_id, task_id, run_id, try_number),
-                    )
-                    row = cur.fetchone()
-                    if row:
-                        app_state, records_written, records_rejected = row
-        except Exception as exc:
-            logger.warning("Failed to read NSMO task metrics for %s: %s", task_id, exc)
 
     is_anomaly, reason, baseline_mean = _check_duration_anomaly(task_id, dag_id, duration_sec)
 
     _record_task_audit(
         **{k: ctx[k] for k in _TASK_AUDIT_KEYS},
-        state="NO_DATA" if app_state == "NO_DATA" else "SUCCESS",
+        state="SUCCESS",
         start_time=ti.start_date if ti else None,
         end_time=ti.end_date if ti else None,
         duration_seconds=duration_sec,
@@ -673,14 +641,7 @@ def check_duration_anomaly_and_audit(context: dict[str, Any]) -> None:
         anomaly_reason=reason,
     )
 
-    if task_id in NSMO_TASKS:
-        if records_written is not None or records_rejected is not None:
-            _record_task_lineage(
-                dag_id=dag_id, task_id=task_id, run_id=run_id,
-                records_written=records_written, records_rejected=records_rejected,
-            )
-    else:
-        _record_task_lineage(dag_id=dag_id, task_id=task_id, run_id=run_id)
+    _record_task_lineage(dag_id=dag_id, task_id=task_id, run_id=run_id)
 
     if is_anomaly and baseline_mean:
         spike_pct = ((duration_sec / baseline_mean) - 1.0) * 100.0

@@ -184,7 +184,6 @@ def _resolve_date_range(
     if run_mode not in {"incremental", "backfill"}:
         raise ValueError(f"Unsupported run mode: {run_mode}")
 
-    watermark = get_watermark(DATASET_NAME)
     today = datetime.now(VN_TZ).date()
 
     if run_mode == "backfill":
@@ -194,8 +193,9 @@ def _resolve_date_range(
         crawl_end_date = parse_iso_date(end_date, "end_date")
         if crawl_start_date > crawl_end_date:
             raise ValueError("start_date must be less than or equal to end_date.")
-        return watermark, crawl_start_date, crawl_end_date
+        return None, crawl_start_date, crawl_end_date
 
+    watermark = get_watermark(DATASET_NAME)
     crawl_start_date = (watermark + timedelta(days=1)) if watermark else START_DATE_DEFAULT
     crawl_end_date = parse_iso_date(end_date, "end_date") if end_date else (today - timedelta(days=1))
     return watermark, crawl_start_date, crawl_end_date
@@ -287,7 +287,12 @@ def _run_nsmo_power_ingestion(
                             logger.warning("NEW_SOURCE: Report %s has new sources: %s", current_date, new_sources)
 
                     if records:
-                        watermark_date = max(watermark, last_successful_date) if watermark else last_successful_date
+                        should_update_wm = run_mode == "incremental"
+                        watermark_date = (
+                            (max(watermark, last_successful_date) if watermark else last_successful_date)
+                            if should_update_wm
+                            else None
+                        )
                         if spark is None:
                             spark = create_spark_session("ingest_nsmo_power")
                         write_raw_bronze(
@@ -298,13 +303,14 @@ def _run_nsmo_power_ingestion(
                             watermark_date,
                             namespace=NAMESPACE,
                             dataset_name=DATASET_NAME,
-                            update_watermark_after_write=True,
+                            update_watermark_after_write=should_update_wm,
                         )
-                        watermark = watermark_date
+                        if should_update_wm:
+                            watermark = watermark_date
                         metrics["records_written"] += len(records)
                         logger.info(
                             "Wrote %d NSMO power reports through %s (%d total).",
-                            len(records), watermark_date, metrics["records_written"],
+                            len(records), last_successful_date, metrics["records_written"],
                         )
     finally:
         metrics["records_rejected"] = len(failed_dates)
@@ -316,7 +322,11 @@ def _run_nsmo_power_ingestion(
     if failed_dates:
         raise RuntimeError("NSMO power ingestion incomplete: " + "; ".join(failed_dates))
 
-    logger.info("Fetched %d NSMO power reports; Bronze watermark updated after write.", metrics["records_written"])
+    logger.info(
+        "Fetched %d NSMO power reports%s.",
+        metrics["records_written"],
+        "; Bronze watermark updated after write" if run_mode == "incremental" else " (backfill; watermark unchanged)",
+    )
     return "SUCCESS", crawl_start_date, crawl_end_date
 
 

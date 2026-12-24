@@ -158,7 +158,6 @@ def _fetch_open_meteo(
             record = build_bronze_record(
                 batch_id=batch_id,
                 index=task_index,
-                key_padding=6,
                 source_name=SOURCE_NAME,
                 source_url=response.url,
                 source_data_start_date=window_start_str,
@@ -230,7 +229,6 @@ def _crawl_open_meteo_dates(
 
             window_start_date = window_end_date + timedelta(days=1)
 
-    records.sort(key=lambda rec: rec["bronze_key"])
     return records, failed_dates, last_successful_window_end_date
 
 

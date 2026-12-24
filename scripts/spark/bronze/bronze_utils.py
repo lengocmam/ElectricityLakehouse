@@ -86,12 +86,10 @@ def build_bronze_record(
     source_data_date: str | None = None,
     source_data_start_date: str | None = None,
     source_data_end_date: str | None = None,
-    key_padding: int = 0,
 ) -> dict[str, Any]:
     """Build a standardized 10-column record matching BRONZE_RAW_SCHEMA."""
-    suffix = f"{index:0{key_padding}d}" if key_padding > 0 else str(index)
     return {
-        "bronze_key": f"{batch_id}_{suffix}",
+        "bronze_key": f"{batch_id}_{index}",
         "source_name": source_name,
         "source_url": source_url,
         "source_data_date": source_data_date,

@@ -33,6 +33,8 @@ DEFAULT_ARGS = {
 }
 
 SPARK_APP_DIR = "/opt/lakehouse/scripts/spark"
+MINIO_ACCESS_KEY = os.environ.get("AWS_ACCESS_KEY_ID", "minioadmin")
+MINIO_SECRET_KEY = os.environ.get("AWS_SECRET_ACCESS_KEY", "minioadmin")
 
 SPARK_CONF = {
     "spark.sql.extensions": "org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions",
@@ -43,10 +45,10 @@ SPARK_CONF = {
     "spark.sql.catalog.nessie.io-impl": "org.apache.iceberg.aws.s3.S3FileIO",
     "spark.sql.catalog.nessie.s3.endpoint": "http://minio:9000",
     "spark.sql.catalog.nessie.s3.path-style-access": "true",
-    "spark.sql.catalog.nessie.s3.access-key-id": "minioadmin",
-    "spark.sql.catalog.nessie.s3.secret-access-key": "minioadmin",
-    "spark.executorEnv.AWS_ACCESS_KEY_ID": "minioadmin",
-    "spark.executorEnv.AWS_SECRET_ACCESS_KEY": "minioadmin",
+    "spark.sql.catalog.nessie.s3.access-key-id": MINIO_ACCESS_KEY,
+    "spark.sql.catalog.nessie.s3.secret-access-key": MINIO_SECRET_KEY,
+    "spark.executorEnv.AWS_ACCESS_KEY_ID": MINIO_ACCESS_KEY,
+    "spark.executorEnv.AWS_SECRET_ACCESS_KEY": MINIO_SECRET_KEY,
     "spark.executorEnv.AWS_REGION": "us-east-1",
     "spark.sql.session.timeZone": "Asia/Ho_Chi_Minh",
 }
@@ -67,8 +69,8 @@ SPARK_RESOURCES = {
 SPARK_ENV = {
     "PYTHONPATH": SPARK_APP_DIR,
     "MINIO_ENDPOINT": "http://minio:9000",
-    "AWS_ACCESS_KEY_ID": "minioadmin",
-    "AWS_SECRET_ACCESS_KEY": "minioadmin",
+    "AWS_ACCESS_KEY_ID": MINIO_ACCESS_KEY,
+    "AWS_SECRET_ACCESS_KEY": MINIO_SECRET_KEY,
 }
 
 with DAG(
@@ -98,8 +100,8 @@ with DAG(
             "WATERMARK_DB_USER": "lakehouse_control",
             "WATERMARK_DB_PASSWORD": "lakehouse_control",
             "MINIO_ENDPOINT": "http://minio:9000",
-            "AWS_ACCESS_KEY_ID": "minioadmin",
-            "AWS_SECRET_ACCESS_KEY": "minioadmin",
+            "AWS_ACCESS_KEY_ID": MINIO_ACCESS_KEY,
+            "AWS_SECRET_ACCESS_KEY": MINIO_SECRET_KEY,
             "AWS_REGION": "us-east-1",
             "BACKUP_BUCKET": "warehouse",
         },

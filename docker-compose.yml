@@ -71,7 +71,7 @@ x-spark-common: &spark-common
     minio-init:
       condition: service_completed_successfully
     nessie:
-      condition: service_started
+      condition: service_healthy
 
 services:
   postgres:
@@ -179,6 +179,12 @@ services:
     ports:
       - "19120:19120"
       - "19121:9000"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/q/health/ready"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
     restart: unless-stopped
 
   spark-master:
@@ -195,6 +201,12 @@ services:
     ports:
       - "7077:7077"
       - "8081:8080"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8080/json/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
   spark-worker:
@@ -213,7 +225,13 @@ services:
       - "8083:8081"
     depends_on:
       spark-master:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8081/json/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
     restart: unless-stopped
 
   trino:
@@ -222,12 +240,21 @@ services:
       minio-init:
         condition: service_completed_successfully
       nessie:
-        condition: service_started
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
     ports:
       - "8082:8080"
     volumes:
       - ./config/trino:/etc/trino:ro
       - trino-data:/data/trino
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:8080/v1/info | grep -q '\"starting\":false'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 20s
     restart: unless-stopped
 
   airflow-init:
@@ -290,7 +317,7 @@ services:
       postgres-init:
         condition: service_completed_successfully
       trino:
-        condition: service_started
+        condition: service_healthy
     environment:
       MB_DB_TYPE: postgres
       MB_DB_DBNAME: metabase

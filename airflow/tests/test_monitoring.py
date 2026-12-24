@@ -105,7 +105,6 @@ def test_registries_complete_and_consistent():
     assert monitoring.LINEAGE_REGISTRY["gold_processing.gold_load_hourly"] == [
         ("nessie.silver.load", "SILVER", "nessie.gold.fact_load_hourly", "GOLD", "gold/write_gold.py:fact_load_hourly"),
     ]
-    assert len(monitoring.NSMO_TASKS) == 5
 
 
 def test_helper_normalizers_and_sanitizer():
@@ -216,34 +215,31 @@ def test_record_task_start_failure_and_retry_callbacks():
     assert mock_alert.call_args.kwargs["dataset_name"] == "power_daily"
 
 
-def test_check_duration_anomaly_and_audit_nsmo_and_lineage():
-    # NSMO task with NO_DATA and 0 rows -> preserves NO_DATA and skips lineage
-    cur_select = FakeCursor(fetchone_results=[("NO_DATA", 0, 0)])
+def test_check_duration_anomaly_and_audit_and_lineage():
+    # Normal successful run -> records SUCCESS and all registered lineage edges
     cur_lineage = FakeCursor()
-    conns = [FakeConnection(cur_select), FakeConnection(cur_lineage)]
-
     ctx = _make_task_context(task_id="silver_processing.silver_load", duration=15.0)
-    with patch.object(monitoring, "_get_db_connection", side_effect=conns), \
+    with patch.object(monitoring, "_get_db_connection", return_value=FakeConnection(cur_lineage)), \
          patch.object(monitoring, "_check_duration_anomaly", return_value=(False, None, 14.0)), \
          patch.object(monitoring, "_record_task_audit") as mock_audit:
         monitoring.check_duration_anomaly_and_audit(ctx)
 
-    assert mock_audit.call_args.kwargs["state"] == "NO_DATA"
-    assert cur_lineage.executed == []
+    assert mock_audit.call_args.kwargs["state"] == "SUCCESS"
+    assert [row[1][5] for row in cur_lineage.executed] == [
+        "nessie.silver.load",
+        "nessie.silver.load_reject",
+    ]
 
-    # NSMO task with written rows > 0 and rejected == 0 -> only main lineage inserted
-    cur_select2 = FakeCursor(fetchone_results=[("RUNNING", 500, 0)])
+    # Duration anomaly run -> records SUCCESS, lineage, and dispatches DURATION_ANOMALY alert
     cur_lineage2 = FakeCursor()
-    conns2 = [FakeConnection(cur_select2), FakeConnection(cur_lineage2)]
-    with patch.object(monitoring, "_get_db_connection", side_effect=conns2), \
+    with patch.object(monitoring, "_get_db_connection", return_value=FakeConnection(cur_lineage2)), \
          patch.object(monitoring, "_check_duration_anomaly", return_value=(True, "Slow run", 10.0)), \
          patch.object(monitoring, "_record_task_audit") as mock_audit2, \
          patch.object(monitoring, "_send_alert") as mock_alert:
         monitoring.check_duration_anomaly_and_audit(ctx)
 
     assert mock_audit2.call_args.kwargs["state"] == "SUCCESS"
-    assert len(cur_lineage2.executed) == 1
-    assert cur_lineage2.executed[0][1][5] == "nessie.silver.load"
+    assert len(cur_lineage2.executed) == 2
     assert mock_alert.call_args.kwargs["alert_type"] == "DURATION_ANOMALY"
 
 
